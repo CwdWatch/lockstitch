@@ -59,4 +59,26 @@ class StackVmTest {
         };
         assertEquals(3_628_800, run(code));
     }
+
+    @Test
+    void reservesLocalsAboveTheFramePointer() {
+        // callee: local0 = arg + 1; local1 = local0 * 2; return local1
+        byte[] code = {
+            StackVm.PUSH, 10,      //  0: 5
+            StackVm.CALL, 6,       //  2
+            StackVm.HALT, 0,       //  4
+            StackVm.ENTER, 4,      //  6: reserve fp+0, fp+1
+            StackVm.LOAD, 1,       //  8: arg at fp-1
+            StackVm.PUSH, 2,       // 10: 1
+            StackVm.ADD, 0,        // 12
+            StackVm.STORE, 0,      // 14: local0 = 6
+            StackVm.LOAD, 0,       // 16
+            StackVm.PUSH, 4,       // 18: 2
+            StackVm.MUL, 0,        // 20
+            StackVm.STORE, 1,      // 22: local1 = 12
+            StackVm.LOAD, 1,       // 24
+            StackVm.RET, 1,        // 26
+        };
+        assertEquals(12, run(code));
+    }
 }

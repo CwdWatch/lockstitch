@@ -7,7 +7,7 @@ public final class StackVm {
     public static final int NOP = 0, PUSH = 1, POP = 2, DUP = 3, LOAD = 4, STORE = 5,
             ADD = 6, SUB = 7, MUL = 8, AND = 9, OR = 10, XOR = 11,
             SHL = 12, SHR = 13, USHR = 14, EQ = 15, LT = 16, GT = 17,
-            JMP = 18, JZ = 19, JNZ = 20, CALL = 21, RET = 22, HALT = 23;
+            JMP = 18, JZ = 19, JNZ = 20, CALL = 21, RET = 22, HALT = 23, ENTER = 24;
 
     private final byte[] code;
     private final long[] stack;
@@ -99,6 +99,7 @@ public final class StackVm {
                     fp = savedFps[csp];
                     break;
                 }
+                case ENTER: sp = fp + (int) readVarint(); break;
                 case HALT: readVarint(); return sp > 0 ? stack[sp - 1] : 0;
 
                 default:
