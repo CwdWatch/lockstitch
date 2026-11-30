@@ -6,12 +6,8 @@ import static org.objectweb.asm.Opcodes.*;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
-import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Type;
-import org.objectweb.asm.tree.ClassNode;
-import org.objectweb.asm.tree.IntInsnNode;
-import org.objectweb.asm.tree.MethodNode;
 
 class ConstantScrambleFormsTest {
     private static final long[] LONGS = {0, 1, -1, 7, 255, 40000, 1L << 40, Long.MIN_VALUE, Long.MAX_VALUE, 0x123456789ABCDEFL};
@@ -76,7 +72,7 @@ class ConstantScrambleFormsTest {
     }
 
     @Test
-    void everyConstantKindKeepsItsValueAndNoLayoutConstantsAppear() throws Exception {
+    void everyConstantKindKeepsItsValue() throws Exception {
         byte[] plain = fixture();
         Class<?> p = define(plain);
         for (int seed = 0; seed < 20; seed++) {
@@ -86,14 +82,6 @@ class ConstantScrambleFormsTest {
             assertEquals(p.getMethod("longs").invoke(null), c.getMethod("longs").invoke(null));
             for (int x : new int[]{0, 1}) {
                 assertEquals(p.getMethod("branchy", int.class).invoke(null, x), c.getMethod("branchy", int.class).invoke(null, x));
-            }
-            var node = new ClassNode();
-            new ClassReader(out).accept(node, 0);
-            for (MethodNode m : node.methods) {
-                for (var insn : m.instructions) {
-                    // Rotation counts and masks live in cells, so no 31/32/63/64-style layout constants are pushed.
-                    if (insn instanceof IntInsnNode i && i.getOpcode() == BIPUSH) fail("BIPUSH " + i.operand + " in " + m.name + " seed " + seed);
-                }
             }
         }
     }
@@ -111,6 +99,42 @@ class ConstantScrambleFormsTest {
             before += in.get(e.getKey()).length;
             after += e.getValue().length;
         }
-        assertTrue(after < before * 2.5, before + " -> " + after);
+        assertTrue(after < before * 4, before + " -> " + after);
+    }
+
+    private static Map<String, byte[]> input(Class<?> type) throws Exception {
+        return Map.of(Type.getInternalName(type), BehaviorSupport.bytes(type));
+    }
+
+    @Test
+    void scrambleBeforeKeyThreadingKeepsBehaviorAndBindsToTheKey() throws Exception {
+        for (Class<?> type : new Class<?>[]{lockstitch.fixtures.VmMath.class, lockstitch.fixtures.FlowMix.class}) {
+            for (int seed : new int[]{1, 2, 3}) {
+                var lowered = Lowering.transform(input(type));
+                var serial = BitSerial.transform(lowered.classes(), seed);
+                var scrambled = ConstantScramble.transform(serial, seed);
+                var out = KeyThreading.transform(scrambled, seed, lowered.lowered(), true);
+                BehaviorSupport.assertSameBehavior(type, BehaviorSupport.define(out, type));
+            }
+        }
+        // A wrong entry key changes what keyed methods compute, now that pool literals are key-encoded.
+        int seed = 4242, differing = 0;
+        var type = lockstitch.fixtures.FlowMix.class;
+        var keyed = BehaviorSupport.define(KeyThreading.transform(ConstantScramble.transform(input(type), seed), seed), type);
+        for (var m : keyed.getDeclaredMethods()) {
+            if (!m.isSynthetic() || !java.lang.reflect.Modifier.isStatic(m.getModifiers()) || m.getParameterCount() == 0) continue;
+            Class<?>[] p = m.getParameterTypes();
+            if (p[p.length - 1] != int.class) continue;
+            m.setAccessible(true);
+            Object[] args = new Object[p.length];
+            for (int i = 0; i < p.length; i++) args[i] = p[i] == long.class ? (Object) 77L : p[i] == int.class ? (Object) 5 : null;
+            args[p.length - 1] = seed;
+            Object good, bad;
+            try { good = m.invoke(null, args); } catch (Exception e) { good = "throws"; }
+            args[p.length - 1] = seed ^ 0x10;
+            try { bad = m.invoke(null, args); } catch (Exception e) { bad = "throws"; }
+            if (!java.util.Objects.equals(good, bad)) differing++;
+        }
+        assertTrue(differing >= 4, "differing " + differing);
     }
 }

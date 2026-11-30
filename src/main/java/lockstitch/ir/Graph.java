@@ -22,10 +22,21 @@ public final class Graph {
     private final Map<Long, Integer> table = new HashMap<>();
     private final Map<Long, Integer> xors = new HashMap<>();
     private final Random style;
+    private final int fixedForm;
 
     /** With a non-null style source, XOR gates are randomly rewritten into AND/OR/NOT forms. */
     public Graph(Random style) {
+        this(style, -1);
+    }
+
+    /** Every XOR gate uses the same form (0 plain, 1 and/or/not, 2 sum of products), so equal-shaped gates stay aligned. */
+    public static Graph uniform(int form) {
+        return new Graph(new Random(0), form);
+    }
+
+    private Graph(Random style, int fixedForm) {
         this.style = style;
+        this.fixedForm = fixedForm;
         add(Op.CONST, 0, 0);
         add(Op.CONST, 1, 0);
     }
@@ -99,7 +110,7 @@ public final class Graph {
         Long k = key(Op.XOR, x, y);
         Integer known = xors.get(k);
         if (known != null) return known;
-        int r = switch (style.nextInt(4)) {
+        int r = switch (fixedForm >= 0 ? fixedForm : style.nextInt(4)) {
             case 0, 1 -> cons(Op.XOR, x, y);
             case 2 -> and(or(x, y), not(and(x, y)));
             default -> or(and(x, not(y)), and(not(x), y));
