@@ -2,23 +2,36 @@ package lockstitch;
 
 import static org.objectweb.asm.Opcodes.*;
 
+import java.util.Random;
+import java.util.function.ToIntFunction;
 import org.objectweb.asm.tree.*;
 
 final class IntegralConstants {
     private IntegralConstants() {}
 
-    /** Run once on the original instructions. The caller initializes the int key local. */
+    /** Decoder for one constant: Var(0) is the key local, Var(1) a second live int (or ignored). */
+    record Decoder(Mba.Expr expr, boolean usesNoise) {}
+
+    /** Single-key form, for a body whose key local holds {@code expectedKey} everywhere. */
     static void encode(MethodNode method, int keySlot, int expectedKey) {
+        encode(method, keySlot, insn -> expectedKey, -1, new Random(expectedKey), false);
+    }
+
+    /**
+     * Run once on the original instructions. The caller initializes the int key local, which holds
+     * {@code keyAt(insn)} whenever that instruction runs. {@code noiseSlot} may name another int local.
+     */
+    static void encode(MethodNode method, int keySlot, ToIntFunction<AbstractInsnNode> keyAt, int noiseSlot,
+            Random rng, boolean light) {
         int extraStack = 0;
         for (AbstractInsnNode original : method.instructions.toArray()) {
             int op = original.getOpcode();
             InsnList code = new InsnList();
             if (original instanceof IincInsnNode inc) {
                 code.add(new VarInsnNode(ILOAD, inc.var));
-                decode(code, inc.incr, false, keySlot, expectedKey);
+                extraStack = Math.max(extraStack, 1 + decode(code, inc.incr, false, keySlot, keyAt.applyAsInt(original), noiseSlot, rng, light));
                 code.add(new InsnNode(IADD));
                 code.add(new VarInsnNode(ISTORE, inc.var));
-                extraStack = Math.max(extraStack, 4);
             } else {
                 long value;
                 boolean wide = false;
@@ -32,8 +45,7 @@ final class IntegralConstants {
                     value = l;
                     wide = true;
                 } else continue;
-                decode(code, value, wide, keySlot, expectedKey);
-                extraStack = Math.max(extraStack, wide ? 4 : 2);
+                extraStack = Math.max(extraStack, decode(code, value, wide, keySlot, keyAt.applyAsInt(original), noiseSlot, rng, light));
             }
             method.instructions.insertBefore(original, code);
             method.instructions.remove(original);
@@ -41,18 +53,43 @@ final class IntegralConstants {
         method.maxStack = Math.min(65535, method.maxStack + extraStack);
     }
 
-    private static void decode(InsnList code, long value, boolean wide, int slot, int key) {
-        // a XOR b = (a + b) - 2 * (a & b), modulo the operand width.
-        long bits = value ^ key;
-        for (int op : new int[]{wide ? LADD : IADD, wide ? LAND : IAND}) {
-            if (wide) code.add(new LdcInsnNode(bits));
-            else code.add(new LdcInsnNode((int) bits));
-            code.add(new VarInsnNode(ILOAD, slot));
-            if (wide) code.add(new InsnNode(I2L));
-            code.add(new InsnNode(op));
-        }
-        code.add(new InsnNode(wide ? DUP2 : DUP));
-        code.add(new InsnNode(wide ? LADD : IADD));
-        code.add(new InsnNode(wide ? LSUB : ISUB));
+    /**
+     * Pushes {@code value} given that the key local holds {@code key}. Any other key yields a different
+     * value. Returns the stack slots used.
+     */
+    static int decode(InsnList code, long value, boolean wide, int keySlot, int key, int noiseSlot, Random rng,
+            boolean light) {
+        Decoder d = decoder(value, key, noiseSlot >= 0 && rng.nextBoolean(), rng, light);
+        d.expr().emit(code, wide, (out, index, w) -> {
+            out.add(new VarInsnNode(ILOAD, index == 0 ? keySlot : noiseSlot));
+            if (w) out.add(new InsnNode(I2L));
+        });
+        return (wide ? 2 : 1) * (d.expr().depth() + 1);
+    }
+
+    /**
+     * Builds an expression equal to {@code value} (modulo 2^32, or 2^64 when the key is sign extended)
+     * when Var(0) = key. It is a random MBA of the key and a stored literal, wrapped in invertible
+     * affine and quadratic maps; the stored literal is the preimage that makes the result come out.
+     */
+    static Decoder decoder(long value, int key, boolean noise, Random rng, boolean light) {
+        long k = key;
+        Mba.Kind kind = new Mba.Kind[]{Mba.Kind.XOR, Mba.Kind.ADD, Mba.Kind.SUB}[rng.nextInt(3)];
+        boolean keyFirst = kind == Mba.Kind.SUB && rng.nextBoolean();
+
+        Mba.Perm outer = light ? new Mba.Perm(0, 1, 0) : Mba.Perm.random(rng, false);
+        Mba.Perm inner = light ? new Mba.Perm(0, 1, 0) : Mba.Perm.random(rng, rng.nextBoolean());
+        long core = outer.inverse(value); // outer(core) == value
+        long literal = switch (kind) {
+            case XOR -> core ^ k;
+            case ADD -> core - k;
+            default -> keyFirst ? k - core : core + k;
+        };
+        Mba.Expr stored = light ? new Mba.Const(literal) : inner.apply(new Mba.Const(inner.inverse(literal)));
+        Mba.Expr third = noise ? new Mba.Var(1) : new Mba.Const(rng.nextLong());
+        Mba.Expr[] vars = keyFirst ? new Mba.Expr[]{new Mba.Var(0), stored, third}
+                : new Mba.Expr[]{stored, new Mba.Var(0), third};
+        Mba.Expr body = Mba.linear(kind, 3, rng, light ? 2 : 3, light ? 3 : 6).subst(vars);
+        return new Decoder(light ? body : outer.apply(body), noise);
     }
 }
