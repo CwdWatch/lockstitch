@@ -85,17 +85,18 @@ public final class Lockstitch {
     }
 
     /**
-     * Runs every pass. VM first (it needs plain integer code), bit loops on the plain
-     * arithmetic left, key threading with MBAs over everything, constant scrambling last.
+     * Runs every pass. Bit loops first, on the original arithmetic. The VM then takes the
+     * plain integer methods, bit loops included. Constant scrambling comes before key
+     * threading, so key threading decodes the scramble pool literals from the live key.
      * A separate Mba pass is left out: key threading already applies MBAs, and running
      * both makes methods exceed the JVM size limit. Adds the lowered method ids to lowered.
      */
     static Map<String, byte[]> protect(Map<String, byte[]> classes, int seed, Set<String> lowered) {
-        var lowering = Lowering.transform(classes);
+        var serial = BitSerial.transform(classes, seed);
+        var lowering = Lowering.transform(serial);
         lowered.addAll(lowering.lowered());
-        var serial = BitSerial.transform(lowering.classes(), seed);
-        var keyed = KeyThreading.transform(serial, seed, lowering.lowered(), true);
-        return ConstantScramble.transform(keyed, seed);
+        var scrambled = ConstantScramble.transform(lowering.classes(), seed);
+        return KeyThreading.transform(scrambled, seed, lowering.lowered(), true);
     }
 
     private static String internalName(String path) {
