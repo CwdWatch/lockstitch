@@ -10,6 +10,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -30,40 +31,108 @@ final class Lowering {
 
     private static final String VM = "lockstitch/StackVm";
 
-    /** {@code lowered} holds {@link #key} ids of every rewritten method. */
-    record Result(Map<String, byte[]> classes, Set<String> lowered) {}
+    /** {@code lowered} holds {@link #key} ids of every rewritten method; runtime is null if none were. */
+    record Result(Map<String, byte[]> classes, Set<String> lowered, Runtime runtime) {}
+
+    /** The interpreter class the stubs call. */
+    record Runtime(String name, byte[] bytes) {}
+
+    private static final String EXEC_DESC = "(Ljava/lang/String;I[JJ)J";
+    /** Stream chunk size; a string constant holds at most 65535 modified UTF-8 bytes. */
+    private static final int CHUNK_UTF = 60000;
 
     static String key(String owner, MethodNode m) {
         return owner + '.' + m.name + m.desc;
     }
 
+    /** Unrandomized mode: fixed opcodes, no decoys, the template interpreter itself. */
     static Result transform(Map<String, byte[]> classes) {
-        var output = new LinkedHashMap<String, byte[]>();
-        var lowered = new HashSet<String>();
+        return transform(classes, null, 0);
+    }
+
+    static Result transform(Map<String, byte[]> classes, long seed) {
+        return transform(classes, new Random(seed), seed);
+    }
+
+    private static Result transform(Map<String, byte[]> classes, Random build, long seed) {
+        var nodes = new LinkedHashMap<String, ClassNode>();
+        var picked = new HashMap<String, List<MethodNode>>();
+        var targets = new ArrayList<VmRuntime.Target>();
         classes.forEach((name, bytes) -> {
             var owner = new ClassNode();
             new ClassReader(bytes).accept(owner, ClassReader.EXPAND_FRAMES);
             List<MethodNode> selected = select(owner);
-            if (selected.isEmpty()) {
-                output.put(name, bytes);
-                return;
+            if (selected.isEmpty()) return;
+            nodes.put(name, owner);
+            picked.put(name, selected);
+            if ((owner.access & ACC_PUBLIC) != 0) {
+                for (var m : selected) {
+                    if ((m.access & ACC_PUBLIC) != 0 && CALLABLE.contains(m.desc)) {
+                        targets.add(new VmRuntime.Target(owner.name, m.name, m.desc));
+                    }
+                }
             }
-            var stream = new Stream(owner.name, selected);
-            String code = stream.encode();
+        });
+        if (nodes.isEmpty()) return new Result(classes, Set.of(), null);
+
+        var params = build == null ? VmRuntime.TEMPLATE : VmRuntime.params(build);
+        Runtime runtime;
+        if (build == null) {
+            try (var in = StackVm.class.getResourceAsStream("StackVm.class")) {
+                runtime = new Runtime(params.name(), in.readAllBytes());
+            } catch (java.io.IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        } else {
+            runtime = new Runtime(params.name(), VmRuntime.generate(params, targets, new Random(build.nextLong())));
+        }
+
+        var output = new LinkedHashMap<String, byte[]>(classes);
+        var lowered = new HashSet<String>();
+        nodes.forEach((name, owner) -> {
+            var selected = picked.get(name);
+            var rnd = new Random(seed * 31 + name.hashCode());
+            var stream = new Stream(owner.name, selected, build == null ? null : rnd);
+            byte[] plain = stream.bytes();
+            long streamSeed = rnd.nextLong();
+            var entries = new HashSet<Integer>();
+            for (var m : selected) entries.add(stream.entry(m));
+            byte[] code = VmRuntime.encrypt(plain, entries, params, streamSeed, rnd);
             for (var m : selected) {
-                stub(m, code, stream.entry(m));
+                stub(m, chunks(code), VmRuntime.entry(stream.entry(m), streamSeed), streamSeed, runtime.name(),
+                        params.exec(), rnd);
                 lowered.add(key(owner.name, m));
             }
             var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             owner.accept(writer);
             output.put(name, writer.toByteArray());
         });
-        return new Result(output, lowered);
+        return new Result(output, lowered, runtime);
     }
 
-    /** Lowers one method whose calls, if any, are to itself. Its entry is offset 0. */
+    private static final Set<String> CALLABLE = Set.of("(I)I", "(II)I", "(J)J", "(JJ)J");
+
+    /** Lowers one method whose calls, if any, are to itself. Returns the plain stream; its entry is offset 0. */
     static byte[] lower(MethodNode method) {
-        return new Stream(null, List.of(method)).bytes();
+        return new Stream(null, List.of(method), null).bytes();
+    }
+
+    private static List<String> chunks(byte[] code) {
+        var out = new ArrayList<String>();
+        var sb = new StringBuilder();
+        int utf = 0;
+        for (byte b : code) {
+            int w = b > 0 ? 1 : 2;
+            if (utf + w > CHUNK_UTF) {
+                out.add(sb.toString());
+                sb.setLength(0);
+                utf = 0;
+            }
+            sb.append((char) (b & 0xFF));
+            utf += w;
+        }
+        out.add(sb.toString());
+        return out;
     }
 
     /** Per-method part of eligibility; {@link #select} adds the call-graph condition. */
@@ -134,10 +203,16 @@ final class Lowering {
         return null;
     }
 
-    private static void stub(MethodNode m, String code, int entry) {
+    private static void stub(MethodNode m, List<String> chunks, int entry, long seed, String runtime, String exec,
+            Random rnd) {
         Type[] args = Type.getArgumentTypes(m.desc);
         var body = new InsnList();
-        body.add(new LdcInsnNode(code));
+        body.add(new LdcInsnNode(chunks.get(0)));
+        for (int i = 1; i < chunks.size(); i++) {
+            body.add(new LdcInsnNode(chunks.get(i)));
+            body.add(new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "concat",
+                    "(Ljava/lang/String;)Ljava/lang/String;", false));
+        }
         body.add(new LdcInsnNode(entry));
         body.add(new LdcInsnNode(args.length));
         body.add(new IntInsnNode(NEWARRAY, T_LONG));
@@ -150,7 +225,13 @@ final class Lowering {
             body.add(new InsnNode(LASTORE));
             slot += args[k].getSize();
         }
-        body.add(new MethodInsnNode(INVOKESTATIC, VM, "exec", "(Ljava/lang/String;I[J)J", false));
+        long salt = rnd.nextLong(), mul = rnd.nextLong() | 1;
+        body.add(new LdcInsnNode(seed ^ (salt * mul)));
+        body.add(new LdcInsnNode(salt));
+        body.add(new LdcInsnNode(mul));
+        body.add(new InsnNode(LMUL));
+        body.add(new InsnNode(LXOR));
+        body.add(new MethodInsnNode(INVOKESTATIC, runtime, exec, EXEC_DESC, false));
         Type result = Type.getReturnType(m.desc);
         switch (result.getSort()) {
             case Type.VOID -> { body.add(new InsnNode(POP2)); body.add(new InsnNode(RETURN)); }
@@ -165,52 +246,69 @@ final class Lowering {
         m.maxLocals = slot;
     }
 
+    /** One VM instruction; ref is a LabelNode or MethodNode target, or the label a MARK stands for. */
+    private record Insn(int op, long operand, Object ref) {}
+
+    private static final int MARK = -1;
+    /** One in this many source instructions is preceded by an opaque-false branch (randomized mode only). */
+    private static final int OPAQUE_EVERY = 14;
+
     /**
-     * Encodes methods back to back. Branch and call operands are varints whose width
-     * depends on the targets, so encoding repeats until every label and entry offset is
-     * stable. Offsets only grow between rounds, so this terminates.
+     * Encodes methods back to back into a plain stream: canonical opcodes, 4-byte operands, absolute
+     * targets. Falling into a jump target goes through a JMP, so every target starts its own key chain.
+     * In randomized mode, opaque-false branches lead to dead blocks of decoy instructions and calls.
      */
     private static final class Stream {
         private final String owner;
         private final List<MethodNode> methods;
-        private Map<Object, Integer> pcs = new HashMap<>();
-        private Map<Object, Integer> next;
-        private ByteArrayOutputStream out;
+        private final Random rnd;
+        private final List<Insn> insns = new ArrayList<>();
+        private final Map<Object, Integer> pcs = new HashMap<>();
         /** One entry per VM stack value: true if the value is exact (sign-extended). */
         private ArrayList<Boolean> exact;
         private Map<LabelNode, Integer> depthAt;
         private boolean reachable;
+        private List<LabelNode> deadLabels;
+        private MethodNode current;
 
-        Stream(String owner, List<MethodNode> methods) {
+        Stream(String owner, List<MethodNode> methods, Random rnd) {
             this.owner = owner;
             this.methods = methods;
+            this.rnd = rnd;
         }
 
         int entry(MethodNode m) {
             return pcs.get(m);
         }
 
-        String encode() {
-            byte[] code = bytes();
-            int utf = 0;
-            for (byte b : code) utf += b > 0 ? 1 : 2;
-            if (utf > 65535) throw new IllegalArgumentException("Lowered stream too large for " + owner);
-            var chars = new char[code.length];
-            for (int i = 0; i < code.length; i++) chars[i] = (char) (code[i] & 0xFF);
-            return new String(chars);
+        byte[] bytes() {
+            for (var m : methods) {
+                insns.add(new Insn(MARK, 0, m));
+                method(m);
+            }
+            int pc = 0;
+            for (var insn : insns) {
+                if (insn.op == MARK) pcs.put(insn.ref, pc);
+                else pc += StackVm.size(insn.op);
+            }
+            var out = new ByteArrayOutputStream();
+            for (var insn : insns) {
+                if (insn.op == MARK) continue;
+                out.write(insn.op);
+                long v = insn.operand;
+                if (insn.ref != null) v = pcs.get(insn.ref);
+                if (insn.op == StackVm.PUSHL) {
+                    write4(out, (int) v);
+                    write4(out, (int) (v >> 32));
+                } else if (StackVm.hasOperand(insn.op)) {
+                    write4(out, (int) v);
+                }
+            }
+            return out.toByteArray();
         }
 
-        byte[] bytes() {
-            while (true) {
-                out = new ByteArrayOutputStream();
-                next = new HashMap<>();
-                for (var m : methods) {
-                    next.put(m, out.size());
-                    method(m);
-                }
-                if (next.equals(pcs)) return out.toByteArray();
-                pcs = next;
-            }
+        private static void write4(ByteArrayOutputStream out, int v) {
+            for (int i = 0; i < 4; i++) out.write(v >>> (8 * i));
         }
 
         private void method(MethodNode m) {
@@ -223,15 +321,20 @@ final class Lowering {
             }
             int n = args.length, slots = argSlots;
             java.util.function.IntUnaryOperator offset = s -> s < slots ? -(n - argIndex[s]) : s - slots;
+            current = m;
             if (m.maxLocals > argSlots) emit(StackVm.ENTER, m.maxLocals - argSlots);
 
+            var jumpTargets = new HashSet<LabelNode>();
+            for (var insn : m.instructions) if (insn instanceof JumpInsnNode j) jumpTargets.add(j.label);
+            deadLabels = new ArrayList<>();
             exact = new ArrayList<>();
             depthAt = new HashMap<>();
             reachable = true;
             boolean pendingFrame = false;
             for (var insn = m.instructions.getFirst(); insn != null; insn = insn.getNext()) {
                 if (insn instanceof LabelNode label) {
-                    next.put(label, out.size());
+                    if (reachable && jumpTargets.contains(label)) jump(StackVm.JMP, label);
+                    insns.add(new Insn(MARK, 0, label));
                     Integer depth = depthAt.get(label);
                     pendingFrame = !reachable && depth == null;
                     setDepth(reachable ? exact.size() : depth == null ? 0 : depth);
@@ -244,6 +347,7 @@ final class Lowering {
                     continue;
                 }
                 if (insn instanceof LineNumberNode) continue;
+                if (rnd != null && reachable && rnd.nextInt(OPAQUE_EVERY) == 0) opaqueBranch();
                 int op = insn.getOpcode();
                 switch (op) {
                     case NOP -> {}
@@ -334,7 +438,7 @@ final class Lowering {
                             throw new IllegalArgumentException("Call outside the lowered set: "
                                     + call.owner + '.' + call.name + call.desc);
                         }
-                        emit(StackVm.CALL, pcs.getOrDefault(target, 0));
+                        insns.add(new Insn(StackVm.CALL, 0, target));
                         pop(Type.getArgumentTypes(call.desc).length);
                         Type result = Type.getReturnType(call.desc);
                         if (result.getSort() == Type.VOID) emit(StackVm.POP, 0);
@@ -343,6 +447,63 @@ final class Lowering {
                     default -> throw new IllegalArgumentException("Unsupported opcode " + op);
                 }
             }
+            for (var dead : deadLabels) deadBlock(dead, n);
+        }
+
+        /**
+         * Net-zero stack effect. Jumps to a dead block under a condition that is false for every
+         * 64-bit value: x(x+1) is even, and squares mod 8 are 0, 1 or 4.
+         */
+        private void opaqueBranch() {
+            if (exact.isEmpty()) {
+                emit(StackVm.PUSH, rnd.nextInt());
+                emit(StackVm.DUP, 0);
+            } else {
+                emit(StackVm.DUP, 0);
+            }
+            emit(StackVm.DUP, 0);
+            if (rnd.nextBoolean()) {
+                emit(StackVm.PUSH, 1);
+                emit(StackVm.ADD, 0);
+                emit(StackVm.MUL, 0);
+                emit(StackVm.PUSH, 1);
+                emit(StackVm.AND, 0);
+            } else {
+                emit(StackVm.MUL, 0);
+                emit(StackVm.PUSH, 7);
+                emit(StackVm.AND, 0);
+                emit(StackVm.PUSH, new int[]{2, 3, 5, 6, 7}[rnd.nextInt(5)]);
+                emit(StackVm.EQ, 0);
+            }
+            LabelNode dead;
+            if (deadLabels.isEmpty() || rnd.nextInt(3) == 0) {
+                dead = new LabelNode();
+                deadLabels.add(dead);
+            } else {
+                dead = deadLabels.get(rnd.nextInt(deadLabels.size()));
+            }
+            emit(StackVm.JNZ, 0, dead);
+            if (exact.isEmpty()) emit(StackVm.POP, 0);
+        }
+
+        /** Never executed: decoy instructions, a call into a real lowered method, and a return. */
+        private void deadBlock(LabelNode label, int argCount) {
+            insns.add(new Insn(MARK, 0, label));
+            int count = 2 + rnd.nextInt(4);
+            for (int i = 0; i < count; i++) {
+                emit(StackVm.DECOY0 + rnd.nextInt(StackVm.PLAIN_DECOYS), rnd.nextInt());
+                if (i == count / 2) {
+                    var target = methods.get(rnd.nextInt(methods.size()));
+                    for (int k = Type.getArgumentTypes(target.desc).length; k > 0; k--) {
+                        if (rnd.nextBoolean()) emit(StackVm.PUSH, rnd.nextInt(64) - 8);
+                        else emit(StackVm.LOAD, rnd.nextInt(Math.max(1, argCount)) - argCount);
+                    }
+                    insns.add(new Insn(StackVm.CALL, 0, target));
+                    emit(StackVm.POP, 0);
+                }
+            }
+            emit(StackVm.PUSH, 0);
+            emit(StackVm.RET, argCount);
         }
 
         private static int vmArith(int op) {
@@ -400,7 +561,7 @@ final class Lowering {
 
         private void jump(int vmOp, LabelNode target) {
             depthAt.putIfAbsent(target, exact.size());
-            emit(vmOp, pcs.getOrDefault(target, 0));
+            emit(vmOp, 0, target);
         }
 
         /** Values reaching a label may come from other edges, so none is known exact. */
@@ -418,16 +579,16 @@ final class Lowering {
         }
 
         private void emitSigned(int op, long value) {
-            emit(op, (value << 1) ^ (value >> 63));
+            emit(op, value);
         }
 
         private void emit(int op, long operand) {
-            out.write(op);
-            do {
-                int b = (int) (operand & 0x7F);
-                operand >>>= 7;
-                out.write(operand != 0 ? b | 0x80 : b);
-            } while (operand != 0);
+            emit(op, operand, null);
+        }
+
+        private void emit(int op, long operand, Object ref) {
+            if (op == StackVm.PUSH && operand != (int) operand) op = StackVm.PUSHL;
+            insns.add(new Insn(op, operand, ref));
         }
     }
 }

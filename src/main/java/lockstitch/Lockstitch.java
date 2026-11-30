@@ -17,9 +17,6 @@ import java.util.zip.ZipOutputStream;
 public final class Lockstitch {
     private Lockstitch() {}
 
-    /** Interpreter that lowered method bodies call; shipped in the output when used. */
-    private static final String RUNTIME = "lockstitch/StackVm";
-
     public static void main(String[] args) throws IOException {
         if (args.length != 3) throw new IllegalArgumentException("Usage: lockstitch input.jar output.jar seed");
         transform(Path.of(args[0]), Path.of(args[1]), Integer.parseInt(args[2]));
@@ -45,11 +42,9 @@ public final class Lockstitch {
             }
             var lowered = new java.util.HashSet<String>();
             var transformed = protect(classes, seed, lowered);
-            byte[] runtime = null;
-            if (!lowered.isEmpty()) {
-                if (names.contains(RUNTIME + ".class")) throw new IOException("Input already contains " + RUNTIME);
-                try (var stream = StackVm.class.getResourceAsStream("StackVm.class")) {
-                    runtime = stream.readAllBytes();
+            for (var name : transformed.keySet()) {
+                if (!classes.containsKey(name) && names.contains(name + ".class")) {
+                    throw new IOException("Input already contains " + name);
                 }
             }
             Path temp = Files.createTempFile(output.toAbsolutePath().getParent(), ".lockstitch-", ".jar");
@@ -71,9 +66,10 @@ public final class Lockstitch {
                         }
                         out.closeEntry();
                     }
-                    if (runtime != null) {
-                        out.putNextEntry(new ZipEntry(RUNTIME + ".class"));
-                        out.write(runtime);
+                    for (var added : transformed.entrySet()) {
+                        if (classes.containsKey(added.getKey())) continue;
+                        out.putNextEntry(new ZipEntry(added.getKey() + ".class"));
+                        out.write(added.getValue());
                         out.closeEntry();
                     }
                 }
@@ -85,18 +81,21 @@ public final class Lockstitch {
     }
 
     /**
-     * Runs every pass. Bit loops first, on the original arithmetic. The VM then takes the
-     * plain integer methods, bit loops included. Constant scrambling comes before key
-     * threading, so key threading decodes the scramble pool literals from the live key.
-     * A separate Mba pass is left out: key threading already applies MBAs, and running
-     * both makes methods exceed the JVM size limit. Adds the lowered method ids to lowered.
+     * Runs every pass. Bit loops first, so the original arithmetic becomes bit loops that the
+     * VM then lowers. Constant scrambling comes before key threading, so key threading decodes
+     * the scramble pool literals (including the stubs' stream seed cells) from the live key.
+     * A separate Mba pass is left out: key threading already applies MBAs, and running both
+     * makes methods exceed the JVM size limit. Adds the lowered method ids to lowered. The
+     * generated interpreter class is added to the result after the passes.
      */
     static Map<String, byte[]> protect(Map<String, byte[]> classes, int seed, Set<String> lowered) {
         var serial = BitSerial.transform(classes, seed);
-        var lowering = Lowering.transform(serial);
+        var lowering = Lowering.transform(serial, seed);
         lowered.addAll(lowering.lowered());
         var scrambled = ConstantScramble.transform(lowering.classes(), seed);
-        return KeyThreading.transform(scrambled, seed, lowering.lowered(), true);
+        var result = new LinkedHashMap<>(KeyThreading.transform(scrambled, seed, lowering.lowered(), true));
+        if (lowering.runtime() != null) result.put(lowering.runtime().name(), lowering.runtime().bytes());
+        return result;
     }
 
     private static String internalName(String path) {
