@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.function.Predicate;
 import java.util.TreeMap;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassWriter;
@@ -91,6 +92,14 @@ public final class Mba {
 
         public Expr subst(Expr[] map) { return new Bin(op, left.subst(map), right.subst(map)); }
         public int depth() { return Math.max(left.depth(), 1 + right.depth()); }
+    }
+
+    /** Evaluates every subtree that holds no variable. */
+    static Expr fold(Expr e) {
+        if (!(e instanceof Bin b)) return e;
+        Expr l = fold(b.left()), r = fold(b.right());
+        Expr folded = new Bin(b.op(), l, r);
+        return l instanceof Const && r instanceof Const ? new Const(folded.eval(null)) : folded;
     }
 
     static Expr not(Expr e) { return new Bin('^', e, new Const(-1)); }
@@ -298,6 +307,7 @@ public final class Mba {
     // ---- bytecode rewriting ------------------------------------------------------------
 
     private static final int INSN_BUDGET = 12000;
+    private static final int MAX_DEPTH = 4;
 
     private static Kind kindOf(int op) {
         return switch (op) {
@@ -319,7 +329,7 @@ public final class Mba {
      * adds that int local as a third live variable. Returns the stack depth that was needed.
      */
     static int rewriteArithmetic(MethodNode method, Collection<AbstractInsnNode> sites, int tmp, int keySlot,
-            Random rng) {
+            Random rng, Predicate<AbstractInsnNode> hot) {
         int depth = 0;
         for (AbstractInsnNode insn : sites) {
             if (method.instructions.size() > INSN_BUDGET) break;
@@ -327,7 +337,11 @@ public final class Mba {
             Kind kind = kindOf(op);
             boolean wide = op == LADD || op == LSUB || op == LXOR || op == LAND || op == LOR;
             int vars = keySlot >= 0 ? 3 : 2;
-            Expr e = linear(kind, vars, rng, 2, 5);
+            boolean cheap = hot.test(insn);
+            Expr e = null;
+            for (int attempt = 0; attempt < 8 && (e == null || e.depth() > MAX_DEPTH); attempt++) {
+                e = linear(kind, vars, rng, cheap ? 1 : 2, cheap ? 2 : 4);
+            }
             int store = wide ? LSTORE : ISTORE, load = wide ? LLOAD : ILOAD;
             InsnList code = new InsnList();
             code.add(new VarInsnNode(store, tmp + 2));
@@ -365,7 +379,7 @@ public final class Mba {
                 for (var insn : m.instructions) if (isRewritable(insn)) sites.add(insn);
                 if (sites.isEmpty()) continue;
                 var rng = new Random(((long) seed << 32) ^ (owner.name + '.' + m.name + m.desc).hashCode() ^ 0x4D4241L);
-                rewriteArithmetic(m, sites, m.maxLocals, -1, rng);
+                rewriteArithmetic(m, sites, m.maxLocals, -1, rng, insn -> false);
                 changed = true;
             }
             if (!changed) {
