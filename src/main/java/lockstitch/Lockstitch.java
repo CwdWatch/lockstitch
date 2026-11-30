@@ -8,6 +8,8 @@ import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -41,10 +43,10 @@ public final class Lockstitch {
                     }
                 }
             }
-            var lowering = Lowering.transform(classes);
-            var transformed = KeyThreading.transform(lowering.classes(), seed, lowering.lowered());
+            var lowered = new java.util.HashSet<String>();
+            var transformed = protect(classes, seed, lowered);
             byte[] runtime = null;
-            if (!lowering.lowered().isEmpty()) {
+            if (!lowered.isEmpty()) {
                 if (names.contains(RUNTIME + ".class")) throw new IOException("Input already contains " + RUNTIME);
                 try (var stream = StackVm.class.getResourceAsStream("StackVm.class")) {
                     runtime = stream.readAllBytes();
@@ -80,6 +82,20 @@ public final class Lockstitch {
                 Files.deleteIfExists(temp);
             }
         }
+    }
+
+    /**
+     * Runs every pass. VM first (it needs plain integer code), bit loops on the plain
+     * arithmetic left, key threading with MBAs over everything, constant scrambling last.
+     * A separate Mba pass is left out: key threading already applies MBAs, and running
+     * both makes methods exceed the JVM size limit. Adds the lowered method ids to lowered.
+     */
+    static Map<String, byte[]> protect(Map<String, byte[]> classes, int seed, Set<String> lowered) {
+        var lowering = Lowering.transform(classes);
+        lowered.addAll(lowering.lowered());
+        var serial = BitSerial.transform(lowering.classes(), seed);
+        var keyed = KeyThreading.transform(serial, seed, lowering.lowered(), true);
+        return ConstantScramble.transform(keyed, seed);
     }
 
     private static String internalName(String path) {

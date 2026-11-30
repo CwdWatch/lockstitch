@@ -45,7 +45,7 @@ public final class PassOrderSearch {
         PASSES.put("BitSerial", (s, seed) -> new State(BitSerial.transform(s.classes(), seed), s.lowered()));
     }
 
-    static final List<Class<?>> FIXTURES = List.of(VmMath.class, FlowMix.class, BitMath.class,
+    static final List<Class<?>> FIXTURES = List.of(VmMath.class, FlowMix.class, BitMath.class, BitWide.class,
             KeySteps.class, KeyEntry.class, KeyBox.class, Adjustment.class);
     static final int[] INTS = {0, 1, -1, 7, 31, 255, -128, 40000, Integer.MAX_VALUE, Integer.MIN_VALUE, 0x12345678};
 
@@ -68,7 +68,8 @@ public final class PassOrderSearch {
                     t.setDaemon(true);
                     return t;
                 });
-        var orders = permutations(new ArrayList<>(PASSES.keySet()));
+        var orders = args.length > 1 ? List.of(Arrays.asList(args[1].split(",")))
+                : permutations(new ArrayList<>(PASSES.keySet()));
         var futures = new ArrayList<java.util.concurrent.Future<Outcome>>();
         for (var order : orders) futures.add(pool.submit(() -> evaluate(order, input, inputSize, secrets, expected, seed)));
         var outcomes = new ArrayList<Outcome>();

@@ -27,7 +27,7 @@ tasks.register('passOrder', JavaExec) {
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'lockstitch.PassOrderSearch'
     jvmArgs '-Xverify:all'
-    args project.findProperty('seed') ?: '12345'
+    args = [project.findProperty('seed') ?: '12345'] + (project.findProperty('order') ? [project.findProperty('order')] : [])
 }
 
 tasks.named('test') {

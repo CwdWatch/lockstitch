@@ -47,7 +47,7 @@ class LockstitchTest {
             assertTrue(result.getEntry("data/").isDirectory());
             assertArrayEquals(resource, result.getInputStream(result.getEntry("data/item")).readAllBytes());
             assertArrayEquals(manifest, result.getInputStream(result.getEntry("META-INF/MANIFEST.MF")).readAllBytes());
-            assertArrayEquals(KeyThreading.transform(Map.of(name, bytes), -20).get(name),
+            assertArrayEquals(Lockstitch.protect(Map.of(name, bytes), -20, new java.util.HashSet<>()).get(name),
                     result.getInputStream(result.getEntry(name + ".class")).readAllBytes());
         }
     }
