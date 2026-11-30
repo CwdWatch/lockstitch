@@ -22,6 +22,10 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 17
 }
 
+tasks.register('printClasspath') {
+    doLast { println sourceSets.test.runtimeClasspath.asPath }
+}
+
 tasks.register('passOrder', JavaExec) {
     description = 'Ranks every order of the protection passes; writes build/pass-order.md.'
     classpath = sourceSets.test.runtimeClasspath
