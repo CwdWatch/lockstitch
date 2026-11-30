@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="lockstitch logo">
+  <rect width="256" height="256" rx="48" fill="#0f172a"/>
+  <path d="M84 116V88a44 44 0 0 1 88 0v28" fill="none" stroke="#38bdf8" stroke-width="14" stroke-linecap="round" stroke-dasharray="18 12"/>
+  <rect x="60" y="112" width="136" height="104" rx="18" fill="#38bdf8"/>
+  <path d="M60 164h136" stroke="#0f172a" stroke-width="5"/>
+  <g stroke="#0f172a" stroke-width="7" stroke-linecap="round">
+    <path d="M78 150l20 28M98 150l-20 28"/>
+    <path d="M118 150l20 28M138 150l-20 28"/>
+    <path d="M158 150l20 28M178 150l-20 28"/>
+  </g>
+</svg>
