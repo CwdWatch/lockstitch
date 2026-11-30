@@ -1,5 +1,7 @@
 package lockstitch;
 
+import java.nio.charset.StandardCharsets;
+
 public final class StackVm {
     // Every instruction is: opcode byte, then one LEB128 varint operand.
     // Instructions that need no operand still carry one (encode it as 0),
@@ -7,7 +9,10 @@ public final class StackVm {
     public static final int NOP = 0, PUSH = 1, POP = 2, DUP = 3, LOAD = 4, STORE = 5,
             ADD = 6, SUB = 7, MUL = 8, AND = 9, OR = 10, XOR = 11,
             SHL = 12, SHR = 13, USHR = 14, EQ = 15, LT = 16, GT = 17,
-            JMP = 18, JZ = 19, JNZ = 20, CALL = 21, RET = 22, HALT = 23, ENTER = 24;
+            JMP = 18, JZ = 19, JNZ = 20, CALL = 21, RET = 22, HALT = 23, ENTER = 24,
+            // int semantics on long slots: an int value only guarantees its low 32 bits.
+            // SEXT n sign-extends stack[sp-1-n]; the int shifts mask the count to 5 bits.
+            SEXT = 25, ISHL = 26, ISHR = 27, IUSHR = 28;
 
     private final byte[] code;
     private final long[] stack;
@@ -39,8 +44,19 @@ public final class StackVm {
         return (v >>> 1) ^ -(v & 1); // zigzag decode
     }
 
+    /** Entry point for lowered method bodies. Arguments sit below the frame, as for CALL. */
+    public static long exec(String code, int entry, long[] args) {
+        var vm = new StackVm(code.getBytes(StandardCharsets.ISO_8859_1), 8192, 1024);
+        System.arraycopy(args, 0, vm.stack, 0, args.length);
+        return vm.run(entry, args.length);
+    }
+
     public long run() {
-        pc = 0; sp = 0; fp = 0; csp = 0;
+        return run(0, 0);
+    }
+
+    private long run(int entry, int entryArgs) {
+        pc = entry; sp = entryArgs; fp = entryArgs; csp = 0;
         while (true) {
             int op = code[pc++] & 0xFF;
             switch (op) {
@@ -100,6 +116,10 @@ public final class StackVm {
                     break;
                 }
                 case ENTER: sp = fp + (int) readVarint(); break;
+                case SEXT: { int i = sp - 1 - (int) readVarint(); stack[i] = (int) stack[i]; break; }
+                case ISHL:  readVarint(); sp--; stack[sp - 1] = (int) stack[sp - 1] << (int) stack[sp]; break;
+                case ISHR:  readVarint(); sp--; stack[sp - 1] = (int) stack[sp - 1] >> (int) stack[sp]; break;
+                case IUSHR: readVarint(); sp--; stack[sp - 1] = (int) stack[sp - 1] >>> (int) stack[sp]; break;
                 case HALT: readVarint(); return sp > 0 ? stack[sp - 1] : 0;
 
                 default:

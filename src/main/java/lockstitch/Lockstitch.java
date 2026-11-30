@@ -15,6 +15,9 @@ import java.util.zip.ZipOutputStream;
 public final class Lockstitch {
     private Lockstitch() {}
 
+    /** Interpreter that lowered method bodies call; shipped in the output when used. */
+    private static final String RUNTIME = "lockstitch/StackVm";
+
     public static void main(String[] args) throws IOException {
         if (args.length != 3) throw new IllegalArgumentException("Usage: lockstitch input.jar output.jar seed");
         transform(Path.of(args[0]), Path.of(args[1]), Integer.parseInt(args[2]));
@@ -38,7 +41,15 @@ public final class Lockstitch {
                     }
                 }
             }
-            var transformed = KeyThreading.transform(classes, seed);
+            var lowering = Lowering.transform(classes);
+            var transformed = KeyThreading.transform(lowering.classes(), seed, lowering.lowered());
+            byte[] runtime = null;
+            if (!lowering.lowered().isEmpty()) {
+                if (names.contains(RUNTIME + ".class")) throw new IOException("Input already contains " + RUNTIME);
+                try (var stream = StackVm.class.getResourceAsStream("StackVm.class")) {
+                    runtime = stream.readAllBytes();
+                }
+            }
             Path temp = Files.createTempFile(output.toAbsolutePath().getParent(), ".lockstitch-", ".jar");
             try {
                 try (var out = new ZipOutputStream(Files.newOutputStream(temp))) {
@@ -56,6 +67,11 @@ public final class Lockstitch {
                                 stream.transferTo(out);
                             }
                         }
+                        out.closeEntry();
+                    }
+                    if (runtime != null) {
+                        out.putNextEntry(new ZipEntry(RUNTIME + ".class"));
+                        out.write(runtime);
                         out.closeEntry();
                     }
                 }

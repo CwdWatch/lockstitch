@@ -19,6 +19,11 @@ public final class KeyThreading {
 
     /** Both maps use JVM internal names (e.g. sample/Main), without a .class suffix. */
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
+        return transform(classes, seed, Set.of());
+    }
+
+    /** Methods named in {@code lowered} (see {@link Lowering#key}) are left untouched. */
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered) {
         var owners = new TreeMap<String, ClassNode>();
         Set<String> takenNames = new HashSet<>();
         classes.forEach((name, bytes) -> {
@@ -40,7 +45,7 @@ public final class KeyThreading {
             for (var m : owner.methods) if (m.name.equals("<init>")) constructors.add(m.desc);
             for (var method : owner.methods) {
                 String keyedName = null;
-                if (KeyMethod.supportsExtraArgument(method)) {
+                if (!lowered.contains(Lowering.key(owner.name, method)) && KeyMethod.supportsExtraArgument(method)) {
                     if (method.name.equals("<init>")) {
                         if (!constructors.contains(KeyMethod.appendKey(method.desc))) keyedName = "<init>";
                     } else {
@@ -70,7 +75,7 @@ public final class KeyThreading {
             int originalCount = owner.methods.size();
             for (int i = 0; i < originalCount; i++) {
                 var m = owner.methods.get(i);
-                if (KeyMethod.hasCode(m)) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed);
+                if (KeyMethod.hasCode(m) && !lowered.contains(Lowering.key(owner.name, m))) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed);
             }
             if (owner.methods.size() > 65535) throw new IllegalArgumentException("Too many methods in " + owner.name);
             // KeyBody extends the verified input frames. Never load application classes
