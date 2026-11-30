@@ -9,8 +9,7 @@ Changes
 - No seeded subset: the longest chain is converted everywhere. If it exceeds the budget, shorter chains are tried, then the
   scan moves on (partial conversion). Budgets: METHOD_BUDGET=3000, CLASS_BUDGET=9000 added insns
   (`transform(classes, seed, methodBudget, classBudget)` overrides). Locals are reused across chains of a method.
-- Objects from NEW on the stack no longer block conversion (a label is inserted before NEW to name it in frames).
-  UNINITIALIZED_THIS still blocks.
+- Points where a NEW object is not yet initialized (and UNINITIALIZED_THIS) are skipped: frames naming uninitialized labels broke KeyFlow.
 - Seed variation left: loop shape (top/bottom test), counter origin, bit order/permutation, bit extraction form, deposit op.
 - Loops use only int/long locals, shifts, masks, IF_ICMPEQ/NE, GOTO, I2L/L2I: Lowering accepts the output.
 

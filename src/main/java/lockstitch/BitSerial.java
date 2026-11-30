@@ -47,8 +47,11 @@ public final class BitSerial implements Opcodes {
         }
     }
 
+    /** Marks an object created by NEW and not yet initialized; methods holding one are left alone. */
+    private static final Object NEW_MARK = new Object();
+
     private static boolean uninit(Object o) {
-        return o == UNINITIALIZED_THIS;
+        return o instanceof LabelNode || o == NEW_MARK || o == UNINITIALIZED_THIS;
     }
 
     private static boolean wide(Object o) {
@@ -292,8 +295,7 @@ public final class BitSerial implements Opcodes {
     }
 
     /** Applies one instruction. Returns false when control does not fall through or the effect is unknown. */
-    private static boolean step(State s, AbstractInsnNode in, ClassNode owner,
-            Map<AbstractInsnNode, LabelNode> news) {
+    private static boolean step(State s, AbstractInsnNode in, ClassNode owner) {
         int op = in.getOpcode();
         var st = s.stack;
         if (op < 0) return true;
@@ -397,7 +399,7 @@ public final class BitSerial implements Opcodes {
                 Type r = Type.getReturnType(call.desc);
                 if (r.getSort() != Type.VOID) st.add(frameType(r));
             }
-            case NEW -> st.add(news.get(in));
+            case NEW -> st.add(NEW_MARK);
             case NEWARRAY -> {
                 pop(s);
                 st.add(switch (((IntInsnNode) in).operand) {
@@ -437,13 +439,10 @@ public final class BitSerial implements Opcodes {
                 list.add(new VarInsnNode(ISTORE, inc.var));
                 m.instructions.insert(inc, list);
                 m.instructions.remove(inc);
-            } else if (in.getOpcode() == NEW) { // a label to name the uninitialized object in frames
-                m.instructions.insertBefore(in, new LabelNode());
             }
         }
         var code = m.instructions.toArray();
-        var news = new IdentityHashMap<AbstractInsnNode, LabelNode>();
-        for (var in : code) if (in.getOpcode() == NEW) news.put(in, (LabelNode) in.getPrevious());
+
         var targets = new HashSet<LabelNode>();
         for (var in : code) {
             if (in instanceof JumpInsnNode j) {
@@ -474,7 +473,7 @@ public final class BitSerial implements Opcodes {
                 cur = fromFrame(f, m.maxLocals);
             } else if (cur != null && in.getOpcode() >= 0) {
                 before.put(in, cur.copy());
-                if (!step(cur, in, owner, news)) cur = null;
+                if (!step(cur, in, owner)) cur = null;
             }
         }
 
