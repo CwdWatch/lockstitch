@@ -24,6 +24,11 @@ public final class KeyThreading {
 
     /** Methods named in {@code lowered} (see {@link Lowering#key}) are left untouched. */
     static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered) {
+        return transform(classes, seed, lowered, false);
+    }
+
+    /** With {@code mba}, int and long add, sub, xor, and, or in keyed bodies also become MBA expressions. */
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered, boolean mba) {
         var owners = new TreeMap<String, ClassNode>();
         Set<String> takenNames = new HashSet<>();
         classes.forEach((name, bytes) -> {
@@ -75,7 +80,7 @@ public final class KeyThreading {
             int originalCount = owner.methods.size();
             for (int i = 0; i < originalCount; i++) {
                 var m = owner.methods.get(i);
-                if (KeyMethod.hasCode(m) && !lowered.contains(Lowering.key(owner.name, m))) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed);
+                if (KeyMethod.hasCode(m) && !lowered.contains(Lowering.key(owner.name, m))) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed, mba);
             }
             if (owner.methods.size() > 65535) throw new IllegalArgumentException("Too many methods in " + owner.name);
             // KeyBody extends the verified input frames. Never load application classes

@@ -2,17 +2,17 @@ package lockstitch;
 
 import static org.objectweb.asm.Opcodes.*;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Random;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.InsnList;
-import org.objectweb.asm.tree.InsnNode;
-import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
-import org.objectweb.asm.tree.VarInsnNode;
 
 final class KeyMethod {
     final ClassNode owner;
@@ -65,25 +65,37 @@ final class KeyMethod {
         return seed ^ (callerTags.get(caller) << (Integer.SIZE - tagBits()));
     }
 
-    void rewrite(int seed) {
+    /**
+     * Every block of the body gets its own key (see {@link KeyFlow}); constants and outgoing call keys are
+     * decoded from the key local of their block. With {@code mba}, original int and long add, sub, xor, and
+     * and or become MBA expressions that also use the key local.
+     */
+    void rewrite(int seed, boolean mba) {
         int bits = tagBits();
         // Valid incoming keys differ only in the high 'bits' positions. Shifting
         // them out gives one body key even on recursive or mutually recursive edges.
         int bodyKey = (seed << bits) + delta;
         boolean keyed = keyedName != null;
         MethodNode body = keyed ? moveBodyToImplementation(seed) : original;
-        int slot = body.maxLocals;
-        IntegralConstants.encode(body, slot, bodyKey);
-        KeyBody.enter(body, keyed ? argumentSlots(original) : -1, seed, bits, delta);
+        var rng = new Random(((long) seed << 32) ^ (owner.name + '.' + original.name + original.desc).hashCode());
+        var flow = new KeyFlow(body, bodyKey, rng);
+        var arithmetic = new ArrayList<AbstractInsnNode>();
+        if (mba) for (var insn : body.instructions) if (Mba.isRewritable(insn)) arithmetic.add(insn);
+
+        int noise = flow.hasHandlers ? flow.baseSlot : -1;
+        IntegralConstants.encode(body, flow.keySlot, flow::keyAt, noise, rng, flow.light);
+        int[] callStack = {0};
         outgoing.forEach((call, target) -> {
             var argument = new InsnList();
-            argument.add(new VarInsnNode(ILOAD, slot));
-            argument.add(new LdcInsnNode(target.incomingFrom(this, seed) - bodyKey));
-            argument.add(new InsnNode(IADD));
+            callStack[0] = Math.max(callStack[0], IntegralConstants.decode(argument, target.incomingFrom(this, seed),
+                    false, flow.keySlot, flow.keyAt(call), noise, rng, flow.light));
             body.instructions.insertBefore(call, argument);
             call.name = target.keyedName;
             call.desc = target.keyedDescriptor;
         });
+        body.maxStack += callStack[0];
+        flow.apply(keyed ? argumentSlots(original) : -1, seed, bits, delta);
+        if (!arithmetic.isEmpty()) Mba.rewriteArithmetic(body, arithmetic, body.maxLocals, flow.keySlot, rng);
     }
 
     private MethodNode moveBodyToImplementation(int seed) {
