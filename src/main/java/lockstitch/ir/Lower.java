@@ -37,8 +37,18 @@ public final class Lower {
 
     private record Piece(int word, int rot, int mask) {}
 
+    /** Supplies rotation and shift counts: pushes an int whose low five bits are d (0 < d < 32). */
+    public interface Counts {
+        void push(InsnList code, int d);
+    }
+
     public static Code emit(Lift.Result lifted, int firstTemp) {
-        return new Emitter(lifted, firstTemp).emit();
+        return new Emitter(lifted, firstTemp, null).emit();
+    }
+
+    /** Like {@link #emit(Lift.Result, int)}, but counts come from {@code counts} instead of literals. */
+    public static Code emit(Lift.Result lifted, int firstTemp, Counts counts) {
+        return new Emitter(lifted, firstTemp, counts).emit();
     }
 
     private static final class Emitter {
@@ -56,7 +66,10 @@ public final class Lower {
         final InsnList code = new InsnList();
         int stackDepth, maxStack;
 
-        Emitter(Lift.Result in, int firstTemp) {
+        final Counts counts;
+
+        Emitter(Lift.Result in, int firstTemp, Counts counts) {
+            this.counts = counts;
             this.in = in;
             this.g = in.graph();
             this.firstTemp = firstTemp;
@@ -230,12 +243,22 @@ public final class Lower {
         void rotate(int d) {
             if (d == 0) return;
             code.add(new InsnNode(DUP));
-            push(d);
+            shiftCount(d, false);
             code.add(new InsnNode(ISHL));
             code.add(new InsnNode(SWAP));
-            push(32 - d);
+            shiftCount(d, true);
             code.add(new InsnNode(IUSHR));
             code.add(new InsnNode(IOR));
+        }
+
+        /** Pushes d, or 32 - d when right is set. */
+        void shiftCount(int d, boolean right) {
+            if (counts == null) {
+                push(right ? 32 - d : d);
+                return;
+            }
+            counts.push(code, d);
+            if (right) code.add(new InsnNode(INEG));
         }
 
         List<Piece> pieces(int[] bits, int from, int to) {
@@ -279,10 +302,10 @@ public final class Lower {
                 load(p.word());
                 int m = p.mask(), d = p.rot();
                 if (d != 0 && (m & ((1 << d) - 1)) == 0) {
-                    push(d);
+                    shiftCount(d, false);
                     code.add(new InsnNode(ISHL));
                 } else if (d != 0 && (m >>> d) == 0) {
-                    push(32 - d);
+                    shiftCount(d, true);
                     code.add(new InsnNode(IUSHR));
                 } else rotate(d);
                 // Bits that moved by a pure shift or were never junk need no mask when all lanes are kept.
