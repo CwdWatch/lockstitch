@@ -36,9 +36,9 @@ public final class LicenseCheck {
     public static void main(String[] args) {
         int found = 0;
         long first = -1;
-        for (long hi = 0; hi < 4; hi++) {
+        for (long hi = 0; hi < 2; hi++) {
             long prefix = (0x4CL << 56) | (hi * 0x041041L << 32);
-            for (int i = 0; i < 2000; i++) {
+            for (int i = 0; i < 400; i++) {
                 long k = prefix | ((i * 2654435761L) & 0xFFFFFFFFL);
                 if (check(k)) {
                     found++;
@@ -48,6 +48,6 @@ public final class LicenseCheck {
         }
         System.out.println("found " + found + " first " + Long.toHexString(first));
         System.out.println(describe(first) + " " + describe(first + 1) + " " + describe(-5));
-        System.out.println(find(0x4C00000000000000L, 1 << 12));
+        System.out.println(find(0x4C00000000000000L, 1 << 10));
     }
 }

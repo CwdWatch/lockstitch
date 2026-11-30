@@ -46,7 +46,7 @@ public final class Crunch {
 
     public static void main(String[] args) {
         int best = 0, arg = 0;
-        for (int i = 1; i < 300; i++) {
+        for (int i = 1; i < 150; i++) {
             int c = collatz(i);
             if (c > best) {
                 best = c;

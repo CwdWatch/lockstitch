@@ -75,7 +75,7 @@ public final class ModPow {
         System.out.println(mulmod(1L << 61, 1L << 60, (1L << 62) - 57));
         int count = 0;
         long last = 0;
-        for (long n = 1000000000000L; count < 2; n++) {
+        for (long n = 1000000000L; count < 1; n++) {
             if (isPrime(n)) {
                 count++;
                 last = n;
