@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.UnaryOperator;
 import lockstitch.fixtures.BitMath;
+import lockstitch.fixtures.BitVar;
 import lockstitch.fixtures.BitWide;
 import lockstitch.fixtures.VmMath;
 import org.junit.jupiter.api.Test;
@@ -23,7 +24,7 @@ class BitSerialTest {
             Integer.MAX_VALUE, Integer.MIN_VALUE, 0x12345678, -0x7654321};
     private static final long[] LONGS = {0, 1, -1, 5, Long.MAX_VALUE, Long.MIN_VALUE, 0x123456789ABCDEFL,
             -0x7654321FEDCBAL, Integer.MIN_VALUE, 1L << 32};
-    private static final List<Class<?>> FIXTURES = List.of(BitMath.class, VmMath.class, BitWide.class);
+    private static final List<Class<?>> FIXTURES = List.of(BitMath.class, VmMath.class, BitWide.class, BitVar.class);
 
     private static String name(Class<?> c) {
         return Type.getInternalName(c);
@@ -67,6 +68,8 @@ class BitSerialTest {
             int pick = Math.floorMod(i * 31 + k * 17, 1 << 20);
             if (types[k] == int.class) args[k] = INTS[pick % INTS.length];
             else if (types[k] == long.class) args[k] = LONGS[pick % LONGS.length];
+            else if (types[k] == int[].class) args[k] = new int[]{INTS[pick % INTS.length], pick % 40 - 5, pick % 70, -pick % 35};
+            else if (types[k] == long[].class) args[k] = new long[]{LONGS[pick % LONGS.length], LONGS[(pick / 3) % LONGS.length]};
             else args[k] = "s" + pick % 5;
         }
         return args;
@@ -163,8 +166,7 @@ class BitSerialTest {
                 List.of("lower", "key", "bit"), List.of("bit", "lower", "key"),
                 List.of("key", "bit", "lower"));
         for (var order : orders) {
-            // Bit loops for multiply and shifts make VmMath and BitWide too large for Lowering to run after them.
-            var classes = originals(order.indexOf("bit") < order.indexOf("lower") ? List.of(BitMath.class) : FIXTURES);
+            var classes = originals(order.contains("lower") ? List.of(BitMath.class, VmMath.class, BitWide.class) : FIXTURES);
             try {
                 for (var pass : order) classes = new LinkedHashMap<>(PASSES.get(pass).apply(classes));
                 assertSameBehavior(load(classes));
@@ -186,5 +188,39 @@ class BitSerialTest {
             deepest = Math.max(deepest, loops);
         }
         assertEquals(2, deepest);
+    }
+
+    @Test
+    void everyEligibleOperationBecomesLoops() throws Exception {
+        for (var fixture : List.of(BitVar.class, BitWide.class)) {
+            var node = new ClassNode();
+            new ClassReader(BitSerial.transform(originals(), 3).get(name(fixture))).accept(node, 0);
+            for (var m : node.methods) {
+                if (m.name.equals("<init>")) continue;
+                int loops = 0;
+                for (var in : m.instructions) if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
+                assertTrue(loops > 0, m.name + " has no loop");
+            }
+        }
+    }
+
+    @Test
+    void budgetConvertsOnlyPartOfAMethod() throws Exception {
+        var full = BitSerial.transform(originals(), 4);
+        var part = BitSerial.transform(originals(), 4, 150, 100000);
+        var none = BitSerial.transform(originals(), 4, 0, 100000);
+        String key = name(BitVar.class);
+        assertTrue(part.get(key).length < full.get(key).length);
+        assertArrayEquals(originals().get(key), none.get(key));
+        assertSameBehavior(load(part));
+    }
+
+    @Test
+    void wholePipelineStaysWithinVmLimits() throws Exception {
+        for (int seed = 0; seed < 3; seed++) {
+            var input = originals(List.of(BitMath.class, VmMath.class, BitWide.class));
+            var lowering = Lowering.transform(BitSerial.transform(input, seed));
+            assertEquals(Lowering.transform(input).lowered(), lowering.lowered());
+        }
     }
 }

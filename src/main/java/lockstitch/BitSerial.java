@@ -27,9 +27,6 @@ public final class BitSerial implements Opcodes {
 
     private static final int ADD = 0, SUB = 1, NEG = 2, AND = 3, OR = 4, XOR = 5, MUL = 6, SHL = 7, SHR = 8, USHR = 9;
 
-    /** Marks an object created by NEW and not yet initialized. */
-    private static final class Uninit {}
-
     private static final class State {
         final Object[] locals;
         final ArrayList<Object> stack;
@@ -51,7 +48,7 @@ public final class BitSerial implements Opcodes {
     }
 
     private static boolean uninit(Object o) {
-        return o instanceof LabelNode || o instanceof Uninit || o == UNINITIALIZED_THIS;
+        return o == UNINITIALIZED_THIS;
     }
 
     private static boolean wide(Object o) {
@@ -60,6 +57,12 @@ public final class BitSerial implements Opcodes {
 
     /** Both maps use JVM internal names. Methods that cannot be analysed are left unchanged. */
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
+        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET);
+    }
+
+    /** Budgets bound the instructions added to a method and to a whole class. */
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, int methodBudget,
+            int classBudgetSize) {
         var output = new LinkedHashMap<String, byte[]>();
         classes.forEach((name, bytes) -> {
             var node = new ClassNode();
@@ -69,9 +72,11 @@ public final class BitSerial implements Opcodes {
                 return;
             }
             boolean changed = false;
+            int[] classBudget = {classBudgetSize};
             for (var method : node.methods) {
                 long mixed = ((long) seed << 32) ^ (node.name + '.' + method.name + method.desc).hashCode();
-                changed |= rewrite(node, method, new SplittableRandom(mixed * 0x9E3779B97F4A7C15L));
+                changed |= rewrite(node, method, new SplittableRandom(mixed * 0x9E3779B97F4A7C15L), classBudget,
+                        methodBudget);
             }
             if (!changed) {
                 output.put(name, bytes);
@@ -160,7 +165,7 @@ public final class BitSerial implements Opcodes {
             int w = pushWidth(in);
             if (w != 0) {
                 Integer constant = constantOf(in);
-                boolean count = width == 2 && w == 1 && constant != null; // long shifts take an int count
+                boolean count = width == 2 && w == 1; // long shifts take an int count
                 if (!count) {
                     if (width != 0 && w != width) break;
                     width = w;
@@ -173,7 +178,7 @@ public final class BitSerial implements Opcodes {
                     leaf.value = constant;
                 }
                 items.add(leaf);
-                if (!count) leaves.add(leaf);
+                leaves.add(leaf);
                 continue;
             }
             int kind = opKind(in.getOpcode());
@@ -181,19 +186,22 @@ public final class BitSerial implements Opcodes {
             if (kind < 0 || (width != 0 && w != width)) break;
             width = w;
             boolean shift = kind >= SHL;
-            if (shift && (items.isEmpty() || !items.get(items.size() - 1).constant)) break;
+            if (shift && width == 2 && !items.isEmpty() && !items.get(items.size() - 1).countOnly) break;
             int arity = kind == NEG ? 1 : 2;
             int needed = Math.max(0, arity - items.size());
             int depth = at.stack.size();
             boolean ok = external + needed <= depth;
             for (int k = 1; ok && k <= needed; k++) {
-                ok = at.stack.get(depth - external - k) == (width == 1 ? INTEGER : LONG);
+                Object expected = width == 1 ? INTEGER : LONG;
+                if (shift && width == 2 && needed == 2 && k == 1) expected = INTEGER; // external long shift count
+                ok = at.stack.get(depth - external - k) == expected;
             }
             if (!ok) break;
             var operands = new Node[2];
             for (int k = arity - 1; k >= 0; k--) {
                 if (items.isEmpty()) {
                     var leaf = new Node(-1, null, null, -(++external));
+                    leaf.countOnly = shift && width == 2 && k == 1;
                     leaves.add(leaf);
                     operands[k] = leaf;
                 } else {
@@ -203,8 +211,10 @@ public final class BitSerial implements Opcodes {
             if (shift) {
                 var count = operands[1];
                 if (operands[0].countOnly) break;
-                leaves.removeIf(x -> x == count);
-                dropped.add(count.insn);
+                if (count.kind < 0 && count.constant) {
+                    leaves.removeIf(x -> x == count);
+                    dropped.add(count.insn);
+                }
             } else if ((operands[0] != null && operands[0].countOnly) || (operands[1] != null && operands[1].countOnly)) {
                 break;
             }
@@ -282,7 +292,8 @@ public final class BitSerial implements Opcodes {
     }
 
     /** Applies one instruction. Returns false when control does not fall through or the effect is unknown. */
-    private static boolean step(State s, AbstractInsnNode in, ClassNode owner) {
+    private static boolean step(State s, AbstractInsnNode in, ClassNode owner,
+            Map<AbstractInsnNode, LabelNode> news) {
         int op = in.getOpcode();
         var st = s.stack;
         if (op < 0) return true;
@@ -386,7 +397,7 @@ public final class BitSerial implements Opcodes {
                 Type r = Type.getReturnType(call.desc);
                 if (r.getSort() != Type.VOID) st.add(frameType(r));
             }
-            case NEW -> st.add(new Uninit());
+            case NEW -> st.add(news.get(in));
             case NEWARRAY -> {
                 pop(s);
                 st.add(switch (((IntInsnNode) in).operand) {
@@ -409,9 +420,30 @@ public final class BitSerial implements Opcodes {
 
     // ---- rewriting ---------------------------------------------------------------------
 
-    private static boolean rewrite(ClassNode owner, MethodNode m, SplittableRandom rng) {
+    /** Added instructions allowed per method and per class (the lowered stream of a class must stay below 64 KiB). */
+    static final int METHOD_BUDGET = 3000, CLASS_BUDGET = 9000;
+
+    private static boolean rewrite(ClassNode owner, MethodNode m, SplittableRandom rng, int[] classBudget,
+            int methodBudget) {
         if (m.instructions.size() == 0 || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) return false;
+        for (var in : m.instructions.toArray()) {
+            if (in instanceof IincInsnNode inc) { // x += c is an addition too
+                var list = new InsnList();
+                list.add(new VarInsnNode(ILOAD, inc.var));
+                list.add(inc.incr >= -1 && inc.incr <= 5 ? new InsnNode(ICONST_0 + inc.incr)
+                        : inc.incr >= Byte.MIN_VALUE && inc.incr <= Byte.MAX_VALUE ? new IntInsnNode(BIPUSH, inc.incr)
+                        : new IntInsnNode(SIPUSH, inc.incr));
+                list.add(new InsnNode(IADD));
+                list.add(new VarInsnNode(ISTORE, inc.var));
+                m.instructions.insert(inc, list);
+                m.instructions.remove(inc);
+            } else if (in.getOpcode() == NEW) { // a label to name the uninitialized object in frames
+                m.instructions.insertBefore(in, new LabelNode());
+            }
+        }
         var code = m.instructions.toArray();
+        var news = new IdentityHashMap<AbstractInsnNode, LabelNode>();
+        for (var in : code) if (in.getOpcode() == NEW) news.put(in, (LabelNode) in.getPrevious());
         var targets = new HashSet<LabelNode>();
         for (var in : code) {
             if (in instanceof JumpInsnNode j) {
@@ -442,11 +474,12 @@ public final class BitSerial implements Opcodes {
                 cur = fromFrame(f, m.maxLocals);
             } else if (cur != null && in.getOpcode() >= 0) {
                 before.put(in, cur.copy());
-                if (!step(cur, in, owner)) cur = null;
+                if (!step(cur, in, owner, news)) cur = null;
             }
         }
 
         int base = m.maxLocals, used = 0;
+        int[] left = {methodBudget};
         for (int i = 0; i < code.length; ) {
             var at = before.get(code[i]);
             if (at == null || at.hasUninitialized()
@@ -455,13 +488,17 @@ public final class BitSerial implements Opcodes {
                 continue;
             }
             var cands = find(code, i, at, targets);
-            if (cands.isEmpty()) {
-                i++;
-                continue;
+            int end = -1;
+            for (int c = cands.size() - 1; c >= 0 && end < 0; c--) { // longest chain that fits the budget
+                int size = convert(m, code, i, cands.get(c), at, base, rng, Math.min(left[0], classBudget[0]));
+                if (size >= 0) {
+                    used = Math.max(used, size >> 16);
+                    left[0] -= size & 0xFFFF;
+                    classBudget[0] -= size & 0xFFFF;
+                    end = cands.get(c).end();
+                }
             }
-            var chosen = rng.nextBoolean() ? cands.get(cands.size() - 1) : cands.get(rng.nextInt(cands.size()));
-            if (rng.nextInt(4) != 0) used = Math.max(used, convert(m, code, i, chosen, at, base, rng));
-            i = chosen.end() + 1;
+            i = end < 0 ? i + 1 : end + 1;
         }
         if (used == 0) return false;
         m.maxLocals = base + used;
@@ -473,7 +510,7 @@ public final class BitSerial implements Opcodes {
     /** One loop (or loop nest) that produces a whole word from words held in locals. */
     private static final class Stage {
         int type, kind, shift;
-        Node root, a, b, result;
+        Node root, a, b, result, count;
     }
 
     private static Node materialize(Node n, List<Stage> stages) {
@@ -502,20 +539,22 @@ public final class BitSerial implements Opcodes {
                 stages.add(stage);
                 return stage.result;
             }
-            case SHR, USHR -> {
+            case SHL, SHR, USHR -> {
+                boolean constant = n.right.kind < 0 && n.right.constant;
+                if (n.kind == SHL && constant) {
+                    var shl = new Node(SHL, lower(n.left, stages, mask), null, 0);
+                    shl.value = n.right.value & mask;
+                    return shl;
+                }
                 var stage = new Stage();
                 stage.type = SHIFT_STAGE;
                 stage.kind = n.kind;
-                stage.shift = n.right.value & mask;
                 stage.a = materialize(lower(n.left, stages, mask), stages);
+                if (constant) stage.shift = n.right.value & mask;
+                else stage.count = materialize(lower(n.right, stages, mask), stages);
                 stage.result = new Node(-1, null, null, 0);
                 stages.add(stage);
                 return stage.result;
-            }
-            case SHL -> {
-                var shl = new Node(SHL, lower(n.left, stages, mask), null, 0);
-                shl.value = n.right.value & mask;
-                return shl;
             }
             default -> {
                 var left = n.left == null ? null : lower(n.left, stages, mask);
@@ -749,7 +788,7 @@ public final class BitSerial implements Opcodes {
             });
         }
 
-        void shiftRight(Stage st) {
+        void shift(Stage st) {
             int a = slot.get(st.a), x = slot.get(st.result);
             var s = shape(false);
             ldc(s.from());
@@ -757,10 +796,22 @@ public final class BitSerial implements Opcodes {
             loop(cnt, s.to(), s.step(), () -> {
                 position(s, cnt, pos, true);
                 iload(pos);
-                ldc(st.shift);
-                insn(IADD);
+                if (st.count == null) {
+                    ldc(st.shift);
+                } else {
+                    iload(slot.get(st.count));
+                    ldc(bits - 1);
+                    insn(IAND);
+                }
+                insn(st.kind == SHL ? ISUB : IADD);
                 istore(tt);
-                if (st.kind == SHR) { // clamp the source position to the sign bit
+                if (st.kind == SHL) { // positions below zero read as zero
+                    bitOf(a, tt);
+                    insn(ICONST_1);
+                    iload(tt); ldc(31); insn(IUSHR);
+                    insn(IXOR);
+                    insn(IAND);
+                } else if (st.kind == SHR) { // clamp the source position to the sign bit
                     iload(tt);
                     ldc(bits - 1);
                     insn(ISUB);
@@ -780,9 +831,9 @@ public final class BitSerial implements Opcodes {
         }
     }
 
-    /** Replaces the operations in code[start..end] by bit loops. Returns the number of locals used. */
+    /** Replaces the operations in code[start..end] by bit loops. Returns -1 over budget, else locals used << 16 | instructions added. */
     private static int convert(MethodNode m, AbstractInsnNode[] code, int start, Candidate chain, State at,
-            int base, SplittableRandom rng) {
+            int base, SplittableRandom rng, int budget) {
         boolean isLong = chain.width() == 2;
         var b = new Builder(isLong, rng);
         var leaves = new ArrayList<>(chain.leaves());
@@ -807,7 +858,7 @@ public final class BitSerial implements Opcodes {
         var vars = new ArrayList<Var>();
         Object wordType = isLong ? LONG : INTEGER;
         int wordSize = isLong ? 2 : 1;
-        for (var leaf : leaves) vars.add(new Var(leaf, wordSize, wordType));
+        for (var leaf : leaves) vars.add(leaf.countOnly ? new Var(leaf, 1, INTEGER) : new Var(leaf, wordSize, wordType));
         for (var st : stages) vars.add(new Var(st.result, wordSize, wordType));
         for (var n : stateful) vars.add(new Var(n, 1, INTEGER));
         for (var n : shifts) vars.add(new Var(n, wordSize, wordType));
@@ -861,7 +912,10 @@ public final class BitSerial implements Opcodes {
         b.headLocals = headLocals.toArray();
         b.belowStack = at.stack.subList(0, at.stack.size() - chain.external()).toArray();
 
-        for (int k = leaves.size() - 1; k >= 0; k--) b.wstore(b.slot.get(leaves.get(k)));
+        for (int k = leaves.size() - 1; k >= 0; k--) {
+            var leaf = leaves.get(k);
+            if (leaf.countOnly) b.istore(b.slot.get(leaf)); else b.wstore(b.slot.get(leaf));
+        }
         for (var v : vars) {
             if (v.type() == null || leaves.contains(v.id())) continue;
             int s = ids.get(v.id());
@@ -872,16 +926,18 @@ public final class BitSerial implements Opcodes {
             switch (st.type) {
                 case EXPR_STAGE -> b.expr(st, ordered.get(st));
                 case MUL_STAGE -> b.multiply(st);
-                default -> b.shiftRight(st);
+                default -> b.shift(st);
             }
         }
         b.wload(b.slot.get(out));
 
+        int added = b.out.size();
+        if (added > budget) return -1;
         m.instructions.insertBefore(code[chain.end()], b.out);
         for (int j = start; j <= chain.end(); j++) {
             if (opKind(code[j].getOpcode()) >= 0) m.instructions.remove(code[j]);
         }
         for (int j : chain.dropped()) m.instructions.remove(code[j]);
-        return total;
+        return (total << 16) | added;
     }
 }
