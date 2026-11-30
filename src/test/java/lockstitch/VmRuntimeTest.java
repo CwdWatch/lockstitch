@@ -107,7 +107,7 @@ class VmRuntimeTest {
             }
         }
         System.out.println("stream chars BitWide: " + chars);
-        assertTrue(chars > 0);
+        assertTrue(chars > 65535);
     }
 
     /** Decoy handlers reference real methods that no real path calls from the interpreter. */
