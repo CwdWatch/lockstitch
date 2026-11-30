@@ -22,6 +22,14 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 17
 }
 
+tasks.register('passOrder', JavaExec) {
+    description = 'Ranks every order of the protection passes; writes build/pass-order.md.'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'lockstitch.PassOrderSearch'
+    jvmArgs '-Xverify:all'
+    args project.findProperty('seed') ?: '12345'
+}
+
 tasks.named('test') {
     useJUnitPlatform()
     jvmArgs '-Xverify:all'
