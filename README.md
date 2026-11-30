@@ -197,8 +197,8 @@ version will remove by splitting work into helper methods and classes.
 ./examples/run.sh    # protect and check the examples
 ```
 
-Pushing a `v*` tag runs the release workflow, which tests, checks the examples and
-publishes the JAR.
+To release, raise `version` in `build.gradle`, push, and run **Actions → release → Run
+workflow**. It tests, checks the examples, tags `v<version>` and publishes the JAR.
 
 ## License
 
