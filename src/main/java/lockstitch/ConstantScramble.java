@@ -42,6 +42,10 @@ public final class ConstantScramble {
     private static final int UNIT_RETRIES = 20;
 
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
+        return transform(classes, seed, Selection.ALL);
+    }
+
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Selection selection) {
         var out = new LinkedHashMap<String, byte[]>();
         classes.forEach((name, bytes) -> {
             var node = new ClassNode();
@@ -49,7 +53,7 @@ public final class ConstantScramble {
             boolean changed = false;
             if ((node.version & 0xFFFF) >= V1_7) {
                 for (var m : node.methods) {
-                    if (m.instructions.size() == 0) continue;
+                    if (m.instructions.size() == 0 || !selection.allows(node.name, m, Pass.SCRAMBLE)) continue;
                     var rnd = new Random(seed * 1_000_003L + (node.name + "." + m.name + m.desc).hashCode());
                     changed |= scramble(m, rnd);
                 }

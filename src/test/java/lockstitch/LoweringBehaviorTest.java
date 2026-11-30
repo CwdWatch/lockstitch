@@ -83,7 +83,8 @@ class LoweringBehaviorTest {
             out.write(original());
             out.closeEntry();
         }
-        Lockstitch.main(new String[]{input.toString(), output.toString(), "77"});
+        assertEquals(0, Lockstitch.run(new String[]{"--seed", "77", input.toString(), output.toString()},
+                new java.io.PrintStream(java.io.OutputStream.nullOutputStream()), System.err));
         // Parent is the platform loader, so both VmMath and StackVm come from the output JAR.
         try (var loader = new URLClassLoader(new java.net.URL[]{output.toUri().toURL()},
                 ClassLoader.getPlatformClassLoader())) {

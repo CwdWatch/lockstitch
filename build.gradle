@@ -14,13 +14,34 @@ dependencies {
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }
 
+version = '0.1.0'
+
 application {
+    applicationName = 'lockstitch'
     mainClass = 'lockstitch.Lockstitch'
 }
 
 tasks.withType(JavaCompile).configureEach {
     options.release = 17
 }
+
+tasks.named('jar') {
+    archiveClassifier = 'thin'
+}
+
+tasks.register('fatJar', Jar) {
+    description = 'Runnable jar with ASM bundled: build/libs/lockstitch.jar.'
+    archiveFileName = 'lockstitch.jar'
+    manifest {
+        attributes 'Main-Class': 'lockstitch.Lockstitch', 'Implementation-Version': project.version
+    }
+    from sourceSets.main.output
+    from({ configurations.runtimeClasspath.collect { zipTree(it) } }) {
+        exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', 'module-info.class', 'META-INF/MANIFEST.MF'
+    }
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+tasks.named('assemble') { dependsOn 'fatJar' }
 
 tasks.register('printClasspath') {
     doLast { println sourceSets.test.runtimeClasspath.asPath }
@@ -36,5 +57,7 @@ tasks.register('passOrder', JavaExec) {
 
 tasks.named('test') {
     useJUnitPlatform()
+    dependsOn 'fatJar'
+    systemProperty 'lockstitch.fatJar', tasks.named('fatJar').get().archiveFile.get().asFile.path
     jvmArgs '-Xverify:all'
 }

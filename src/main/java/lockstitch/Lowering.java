@@ -47,21 +47,25 @@ final class Lowering {
 
     /** Unrandomized mode: fixed opcodes, no decoys, the template interpreter itself. */
     static Result transform(Map<String, byte[]> classes) {
-        return transform(classes, null, 0);
+        return transform(classes, null, 0, Selection.ALL);
     }
 
     static Result transform(Map<String, byte[]> classes, long seed) {
-        return transform(classes, new Random(seed), seed);
+        return transform(classes, new Random(seed), seed, Selection.ALL);
     }
 
-    private static Result transform(Map<String, byte[]> classes, Random build, long seed) {
+    static Result transform(Map<String, byte[]> classes, long seed, Selection selection) {
+        return transform(classes, new Random(seed), seed, selection);
+    }
+
+    private static Result transform(Map<String, byte[]> classes, Random build, long seed, Selection selection) {
         var nodes = new LinkedHashMap<String, ClassNode>();
         var picked = new HashMap<String, List<MethodNode>>();
         var targets = new ArrayList<VmRuntime.Target>();
         classes.forEach((name, bytes) -> {
             var owner = new ClassNode();
             new ClassReader(bytes).accept(owner, ClassReader.EXPAND_FRAMES);
-            List<MethodNode> selected = select(owner);
+            List<MethodNode> selected = select(owner, selection);
             if (selected.isEmpty()) return;
             nodes.put(name, owner);
             picked.put(name, selected);
@@ -152,8 +156,12 @@ final class Lowering {
 
     /** Eligible methods whose static calls all target other selected methods of owner. */
     static List<MethodNode> select(ClassNode owner) {
+        return select(owner, Selection.ALL);
+    }
+
+    static List<MethodNode> select(ClassNode owner, Selection selection) {
         var selected = new LinkedHashSet<MethodNode>();
-        for (var m : owner.methods) if (eligible(m)) selected.add(m);
+        for (var m : owner.methods) if (eligible(m) && selection.allows(owner.name, m, Pass.VM)) selected.add(m);
         boolean changed = true;
         while (changed) {
             changed = selected.removeIf(m -> {

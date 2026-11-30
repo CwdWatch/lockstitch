@@ -60,12 +60,21 @@ public final class BitSerial implements Opcodes {
 
     /** Both maps use JVM internal names. Methods that cannot be analysed are left unchanged. */
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
-        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET);
+        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET, Selection.ALL);
+    }
+
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Selection selection) {
+        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET, selection);
+    }
+
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, int methodBudget,
+            int classBudgetSize) {
+        return transform(classes, seed, methodBudget, classBudgetSize, Selection.ALL);
     }
 
     /** Budgets bound the instructions added to a method and to a whole class. */
     static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, int methodBudget,
-            int classBudgetSize) {
+            int classBudgetSize, Selection selection) {
         var output = new LinkedHashMap<String, byte[]>();
         classes.forEach((name, bytes) -> {
             var node = new ClassNode();
@@ -77,6 +86,7 @@ public final class BitSerial implements Opcodes {
             boolean changed = false;
             int[] classBudget = {classBudgetSize};
             for (var method : node.methods) {
+                if (!selection.allows(node.name, method, Pass.BITSERIAL)) continue;
                 long mixed = ((long) seed << 32) ^ (node.name + '.' + method.name + method.desc).hashCode();
                 changed |= rewrite(node, method, new SplittableRandom(mixed * 0x9E3779B97F4A7C15L), classBudget,
                         methodBudget);

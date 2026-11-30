@@ -29,6 +29,12 @@ public final class KeyThreading {
 
     /** With {@code mba}, int and long add, sub, xor, and, or in keyed bodies also become MBA expressions. */
     static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered, boolean mba) {
+        return transform(classes, seed, lowered, mba, Selection.ALL);
+    }
+
+    /** Methods the selection does not allow keep their body and are never keyed, so callers use their original ABI. */
+    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered, boolean mba,
+            Selection selection) {
         var owners = new TreeMap<String, ClassNode>();
         Set<String> takenNames = new HashSet<>();
         classes.forEach((name, bytes) -> {
@@ -50,7 +56,7 @@ public final class KeyThreading {
             for (var m : owner.methods) if (m.name.equals("<init>")) constructors.add(m.desc);
             for (var method : owner.methods) {
                 String keyedName = null;
-                if (KeyMethod.supportsExtraArgument(method)) {
+                if (KeyMethod.supportsExtraArgument(method) && selection.allows(owner.name, method, Pass.KEYS)) {
                     if (method.name.equals("<init>")) {
                         if (!constructors.contains(KeyMethod.appendKey(method.desc))) keyedName = "<init>";
                     } else {
@@ -80,7 +86,7 @@ public final class KeyThreading {
             int originalCount = owner.methods.size();
             for (int i = 0; i < originalCount; i++) {
                 var m = owner.methods.get(i);
-                if (KeyMethod.hasCode(m)) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed, mba, lowered.contains(Lowering.key(owner.name, m)));
+                if (KeyMethod.hasCode(m) && selection.allows(owner.name, m, Pass.KEYS)) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed, mba, lowered.contains(Lowering.key(owner.name, m)));
             }
             if (owner.methods.size() > 65535) throw new IllegalArgumentException("Too many methods in " + owner.name);
             // KeyBody extends the verified input frames. Never load application classes
