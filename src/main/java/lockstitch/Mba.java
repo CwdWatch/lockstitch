@@ -298,6 +298,7 @@ public final class Mba {
         }
 
         Expr apply(Expr x) {
+            if (a0 == 0 && a1 == 1 && a2 == 0) return x;
             if (a2 == 0) return new Bin('+', new Bin('*', new Const(a1), x), new Const(a0));
             return new Bin('+', new Bin('*', new Bin('+', new Bin('*', new Const(a2), x), new Const(a1)), x),
                     new Const(a0));
