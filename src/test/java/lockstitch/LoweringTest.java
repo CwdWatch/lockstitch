@@ -47,17 +47,14 @@ class LoweringTest {
         return new IntInsnNode(Opcodes.BIPUSH, value);
     }
 
+    private static final int PUSH = StackVm.PUSH, ADD = StackVm.ADD, RET = StackVm.RET;
+
     /** F1: straight-line arithmetic and return. */
     @Test
     void f1LowersArithmetic() {
         MethodNode m = method("()I", 0,
                 op(Opcodes.ICONST_2), op(Opcodes.ICONST_3), op(Opcodes.IADD), op(Opcodes.IRETURN));
-        byte[] expected = {
-            StackVm.PUSH, 4,   // 2
-            StackVm.PUSH, 6,   // 3
-            StackVm.ADD, 0,
-            StackVm.RET, 0,    // top level, no arguments
-        };
+        byte[] expected = VmCode.assemble(PUSH, 2, PUSH, 3, ADD, RET, 0);
         assertArrayEquals(expected, Lowering.lower(m));
     }
 
@@ -67,15 +64,14 @@ class LoweringTest {
         MethodNode m = method("(II)I", 3,
                 var(Opcodes.ILOAD, 0), var(Opcodes.ILOAD, 1), op(Opcodes.IADD),
                 var(Opcodes.ISTORE, 2), var(Opcodes.ILOAD, 2), op(Opcodes.IRETURN));
-        byte[] expected = {
-            StackVm.ENTER, 1,  // reserve one local: fp+0 holds original slot 2
-            StackVm.LOAD, 3,   // zigzag -2: argument 0
-            StackVm.LOAD, 1,   // zigzag -1: argument 1
-            StackVm.ADD, 0,
-            StackVm.STORE, 0,  // fp+0
-            StackVm.LOAD, 0,
-            StackVm.RET, 2,    // two arguments
-        };
+        byte[] expected = VmCode.assemble(
+                StackVm.ENTER, 1,  // fp+0 holds original slot 2
+                StackVm.LOAD, -2,  // argument 0
+                StackVm.LOAD, -1,  // argument 1
+                ADD,
+                StackVm.STORE, 0,
+                StackVm.LOAD, 0,
+                RET, 2);
         assertArrayEquals(expected, Lowering.lower(m));
     }
 
@@ -87,14 +83,21 @@ class LoweringTest {
                 op(Opcodes.ICONST_1), new JumpInsnNode(Opcodes.IFEQ, label),
                 push(7), op(Opcodes.IRETURN),
                 label, push(9), op(Opcodes.IRETURN));
-        byte[] expected = {
-            StackVm.PUSH, 2,    // 1
-            StackVm.JZ, 8,      // -> byte 8
-            StackVm.PUSH, 14,   // 7
-            StackVm.RET, 0,
-            StackVm.PUSH, 18,   // 9
-            StackVm.RET, 0,
-        };
+        byte[] expected = VmCode.assemble(
+                PUSH, 1, StackVm.JZ, "else", PUSH, 7, RET, 0,
+                "else:", PUSH, 9, RET, 0);
+        assertArrayEquals(expected, Lowering.lower(m));
+    }
+
+    /** Falling into a jump target goes through a JMP, so the target starts its own key chain. */
+    @Test
+    void f4FallThroughIntoATargetIsExplicit() {
+        var top = new LabelNode();
+        MethodNode m = method("(I)I", 1,
+                top, var(Opcodes.ILOAD, 0), new JumpInsnNode(Opcodes.IFNE, top),
+                op(Opcodes.ICONST_0), op(Opcodes.IRETURN));
+        byte[] expected = VmCode.assemble(
+                StackVm.JMP, "top", "top:", StackVm.LOAD, -1, StackVm.SEXT, 0, StackVm.JNZ, "top", PUSH, 0, RET, 1);
         assertArrayEquals(expected, Lowering.lower(m));
     }
 }
