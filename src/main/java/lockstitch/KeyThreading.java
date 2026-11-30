@@ -22,7 +22,7 @@ public final class KeyThreading {
         return transform(classes, seed, Set.of());
     }
 
-    /** Methods named in {@code lowered} (see {@link Lowering#key}) are left untouched. */
+    /** Methods named in {@code lowered} (see {@link Lowering#key}) are VM stubs: their literals get the strongest decoders. */
     static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Set<String> lowered) {
         return transform(classes, seed, lowered, false);
     }
@@ -50,7 +50,7 @@ public final class KeyThreading {
             for (var m : owner.methods) if (m.name.equals("<init>")) constructors.add(m.desc);
             for (var method : owner.methods) {
                 String keyedName = null;
-                if (!lowered.contains(Lowering.key(owner.name, method)) && KeyMethod.supportsExtraArgument(method)) {
+                if (KeyMethod.supportsExtraArgument(method)) {
                     if (method.name.equals("<init>")) {
                         if (!constructors.contains(KeyMethod.appendKey(method.desc))) keyedName = "<init>";
                     } else {
@@ -80,7 +80,7 @@ public final class KeyThreading {
             int originalCount = owner.methods.size();
             for (int i = 0; i < originalCount; i++) {
                 var m = owner.methods.get(i);
-                if (KeyMethod.hasCode(m) && !lowered.contains(Lowering.key(owner.name, m))) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed, mba);
+                if (KeyMethod.hasCode(m)) methods.get(new Id(owner.name, m.name, m.desc)).rewrite(seed, mba, lowered.contains(Lowering.key(owner.name, m)));
             }
             if (owner.methods.size() > 65535) throw new IllegalArgumentException("Too many methods in " + owner.name);
             // KeyBody extends the verified input frames. Never load application classes

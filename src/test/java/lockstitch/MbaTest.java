@@ -65,9 +65,9 @@ class MbaTest {
         var rng = new Random(11);
         long[] values = {0, 1, -1, 5, 255, 70000, Integer.MIN_VALUE, Integer.MAX_VALUE, Long.MIN_VALUE, 1L << 40, rng.nextLong()};
         for (long value : values) {
-            for (boolean light : new boolean[]{false, true}) {
+            for (var level : IntegralConstants.Level.values()) {
                 int key = rng.nextInt();
-                var d = IntegralConstants.decoder(value, key, rng.nextBoolean(), rng, light).expr();
+                var d = IntegralConstants.decoder(value, key, rng, level);
                 long other = rng.nextLong();
                 assertEquals(value, d.eval(new long[]{key, other}), "wide");
                 assertEquals((int) value, (int) d.eval(new long[]{key, other}), "narrow");
