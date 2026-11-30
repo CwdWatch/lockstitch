@@ -14,5 +14,11 @@ Design
   direction with an odd-multiplier position permutation, bit extraction form, result deposit op (or/xor/add).
 
 Tests: BitSerialTest (behavior over BitMath + VmMath, 12 seeds, composition with Lowering/KeyThreading in 8 orders, determinism).
-Known limits: no IMUL (needs nested loops), no shifts/conversions; only plain-push operands merge; a chain
+Follow-up: IMUL/LMUL and constant-count shifts. Operations needing whole operands (multiply, right shifts) become
+separate "stages" (lower()): the operand subtrees are computed into word locals first, then a shift-and-add nested loop
+(multiply, serial adder inside) or a clamp/mask shift loop runs. Left shifts stay inline (bits of the operand are
+deposited in a word local, bit i reads bit i-k). Chains now include IMUL and shifts by a constant push.
+All typed locals are zeroed up front, so every loop head shares one frame.
+Known limits: variable shift counts and conversions are not handled; Lowering after BitSerial can exceed its stream
+limit and a second BitSerial pass can exceed method size; only plain-push operands merge; a chain
 inside a bytecode region is never merged across labels that are jump/try targets.
