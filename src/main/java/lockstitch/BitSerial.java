@@ -25,7 +25,7 @@ import org.objectweb.asm.tree.*;
 public final class BitSerial implements Opcodes {
     private BitSerial() {}
 
-    private static final int ADD = 0, SUB = 1, NEG = 2, AND = 3, OR = 4, XOR = 5;
+    private static final int ADD = 0, SUB = 1, NEG = 2, AND = 3, OR = 4, XOR = 5, MUL = 6, SHL = 7, SHR = 8, USHR = 9;
 
     /** Marks an object created by NEW and not yet initialized. */
     private static final class Uninit {}
@@ -90,6 +90,9 @@ public final class BitSerial implements Opcodes {
         final int kind; // -1 for a leaf
         final Node left, right;
         final int key; // leaves only: stack order, external operands negative
+        int value; // constant push value, or the masked count of a lowered shift
+        boolean constant, countOnly;
+        int insn = -1;
 
         Node(int kind, Node left, Node right, int key) {
             this.kind = kind;
@@ -99,7 +102,7 @@ public final class BitSerial implements Opcodes {
         }
     }
 
-    private record Candidate(int end, Node root, int external, List<Node> leaves, int width) {}
+    private record Candidate(int end, Node root, int external, List<Node> leaves, List<Integer> dropped, int width) {}
 
     /** 1 for int, 2 for long, 0 otherwise. */
     private static int pushWidth(AbstractInsnNode in) {
@@ -113,6 +116,14 @@ public final class BitSerial implements Opcodes {
         return 0;
     }
 
+    private static Integer constantOf(AbstractInsnNode in) {
+        int op = in.getOpcode();
+        if (op >= ICONST_M1 && op <= ICONST_5) return op - ICONST_0;
+        if (op == BIPUSH || op == SIPUSH) return ((IntInsnNode) in).operand;
+        if (op == LDC && ((LdcInsnNode) in).cst instanceof Integer i) return i;
+        return null;
+    }
+
     private static int opKind(int op) {
         return switch (op) {
             case IADD, LADD -> ADD;
@@ -121,6 +132,10 @@ public final class BitSerial implements Opcodes {
             case IAND, LAND -> AND;
             case IOR, LOR -> OR;
             case IXOR, LXOR -> XOR;
+            case IMUL, LMUL -> MUL;
+            case ISHL, LSHL -> SHL;
+            case ISHR, LSHR -> SHR;
+            case IUSHR, LUSHR -> USHR;
             default -> -1;
         };
     }
@@ -133,6 +148,7 @@ public final class BitSerial implements Opcodes {
         var cands = new ArrayList<Candidate>();
         var items = new ArrayList<Node>();
         var leaves = new ArrayList<Node>();
+        var dropped = new ArrayList<Integer>();
         int width = 0, external = 0, pushes = 0;
         for (int j = start; j < code.length; j++) {
             var in = code[j];
@@ -143,17 +159,29 @@ public final class BitSerial implements Opcodes {
             }
             int w = pushWidth(in);
             if (w != 0) {
-                if (width != 0 && w != width) break;
-                width = w;
+                Integer constant = constantOf(in);
+                boolean count = width == 2 && w == 1 && constant != null; // long shifts take an int count
+                if (!count) {
+                    if (width != 0 && w != width) break;
+                    width = w;
+                }
                 var leaf = new Node(-1, null, null, pushes++);
+                leaf.insn = j;
+                leaf.countOnly = count;
+                if (constant != null) {
+                    leaf.constant = true;
+                    leaf.value = constant;
+                }
                 items.add(leaf);
-                leaves.add(leaf);
+                if (!count) leaves.add(leaf);
                 continue;
             }
             int kind = opKind(in.getOpcode());
             w = opWidth(in.getOpcode());
             if (kind < 0 || (width != 0 && w != width)) break;
             width = w;
+            boolean shift = kind >= SHL;
+            if (shift && (items.isEmpty() || !items.get(items.size() - 1).constant)) break;
             int arity = kind == NEG ? 1 : 2;
             int needed = Math.max(0, arity - items.size());
             int depth = at.stack.size();
@@ -172,8 +200,18 @@ public final class BitSerial implements Opcodes {
                     operands[k] = items.remove(items.size() - 1);
                 }
             }
+            if (shift) {
+                var count = operands[1];
+                if (operands[0].countOnly) break;
+                leaves.removeIf(x -> x == count);
+                dropped.add(count.insn);
+            } else if ((operands[0] != null && operands[0].countOnly) || (operands[1] != null && operands[1].countOnly)) {
+                break;
+            }
             items.add(arity == 2 ? new Node(kind, operands[0], operands[1], 0) : new Node(kind, null, operands[0], 0));
-            if (items.size() == 1) cands.add(new Candidate(j, items.get(0), external, new ArrayList<>(leaves), width));
+            if (items.size() == 1) {
+                cands.add(new Candidate(j, items.get(0), external, new ArrayList<>(leaves), new ArrayList<>(dropped), width));
+            }
         }
         return cands;
     }
@@ -422,39 +460,103 @@ public final class BitSerial implements Opcodes {
                 continue;
             }
             var chosen = rng.nextBoolean() ? cands.get(cands.size() - 1) : cands.get(rng.nextInt(cands.size()));
-            int next = chosen.end() + 1;
-            if (rng.nextInt(4) != 0) {
-                used = Math.max(used, convert(m, code, i, chosen, at, base, rng));
-                i = next;
-            } else {
-                i = next;
-            }
+            if (rng.nextInt(4) != 0) used = Math.max(used, convert(m, code, i, chosen, at, base, rng));
+            i = chosen.end() + 1;
         }
         if (used == 0) return false;
         m.maxLocals = base + used;
         return true;
     }
 
-    private static final class Emitter {
+    private static final int EXPR_STAGE = 0, MUL_STAGE = 1, SHIFT_STAGE = 2;
+
+    /** One loop (or loop nest) that produces a whole word from words held in locals. */
+    private static final class Stage {
+        int type, kind, shift;
+        Node root, a, b, result;
+    }
+
+    private static Node materialize(Node n, List<Stage> stages) {
+        if (n.kind < 0) return n;
+        var stage = new Stage();
+        stage.type = EXPR_STAGE;
+        stage.root = n;
+        stage.result = new Node(-1, null, null, 0);
+        stages.add(stage);
+        return stage.result;
+    }
+
+    /**
+     * Moves every operation that needs whole operands (multiply, right shifts) into its own stage.
+     * The remaining tree only contains operations that work on a bit stream, least significant bit first.
+     */
+    private static Node lower(Node n, List<Stage> stages, int mask) {
+        if (n.kind < 0) return n;
+        switch (n.kind) {
+            case MUL -> {
+                var stage = new Stage();
+                stage.type = MUL_STAGE;
+                stage.a = materialize(lower(n.left, stages, mask), stages);
+                stage.b = materialize(lower(n.right, stages, mask), stages);
+                stage.result = new Node(-1, null, null, 0);
+                stages.add(stage);
+                return stage.result;
+            }
+            case SHR, USHR -> {
+                var stage = new Stage();
+                stage.type = SHIFT_STAGE;
+                stage.kind = n.kind;
+                stage.shift = n.right.value & mask;
+                stage.a = materialize(lower(n.left, stages, mask), stages);
+                stage.result = new Node(-1, null, null, 0);
+                stages.add(stage);
+                return stage.result;
+            }
+            case SHL -> {
+                var shl = new Node(SHL, lower(n.left, stages, mask), null, 0);
+                shl.value = n.right.value & mask;
+                return shl;
+            }
+            default -> {
+                var left = n.left == null ? null : lower(n.left, stages, mask);
+                return new Node(n.kind, left, lower(n.right, stages, mask), 0);
+            }
+        }
+    }
+
+    /** Collects nodes that need a local: carries (add, subtract, negate) and shift-left word buffers. */
+    private static void inlineNodes(Node n, List<Node> stateful, List<Node> shifts) {
+        if (n.kind < 0) return;
+        if (n.left != null) inlineNodes(n.left, stateful, shifts);
+        if (n.right != null) inlineNodes(n.right, stateful, shifts);
+        if (n.kind <= NEG) stateful.add(n);
+        if (n.kind == SHL && n.value != 0) shifts.add(n);
+    }
+
+    private record Shape(int step, int from, int to, int mult, int offset) {}
+
+    private static final class Builder {
         final InsnList out = new InsnList();
         final boolean isLong;
+        final int bits;
         final SplittableRandom rng;
-        int pos, tx, ty, tt;
-        int[] carry;
-        int nextCarry;
-        final Map<Node, Integer> leafSlot = new IdentityHashMap<>();
-        final Map<Node, Integer> carrySlot = new IdentityHashMap<>();
-        final Map<Node, Boolean> shiftLeft = new IdentityHashMap<>();
+        final Map<Node, Integer> slot = new IdentityHashMap<>();
+        Object[] headLocals, belowStack;
+        int cnt, cnt2, pos, posO, tx, ty, tt, mcarry, addend;
 
-        Emitter(boolean isLong, SplittableRandom rng) {
+        Builder(boolean isLong, SplittableRandom rng) {
             this.isLong = isLong;
+            this.bits = isLong ? 64 : 32;
             this.rng = rng;
         }
 
         void insn(int op) { out.add(new InsnNode(op)); }
-        void var(int op, int slot) { out.add(new VarInsnNode(op, slot)); }
-        void iload(int slot) { var(ILOAD, slot); }
-        void istore(int slot) { var(ISTORE, slot); }
+        void var(int op, int s) { out.add(new VarInsnNode(op, s)); }
+        void iload(int s) { var(ILOAD, s); }
+        void istore(int s) { var(ISTORE, s); }
+        void wload(int s) { var(isLong ? LLOAD : ILOAD, s); }
+        void wstore(int s) { var(isLong ? LSTORE : ISTORE, s); }
+        void w(int intOp) { insn(isLong ? intOp + 1 : intOp); } // the long opcode follows the int one
 
         void ldc(int v) {
             if (v >= -1 && v <= 5) insn(ICONST_0 + v);
@@ -463,131 +565,292 @@ public final class BitSerial implements Opcodes {
             else out.add(new LdcInsnNode(v));
         }
 
-        /** Leaves the bit (0 or 1) of the leaf at the current position on the stack. */
-        void extract(Node leaf) {
-            int bits = isLong ? 64 : 32;
-            var slot = leafSlot.get(leaf);
-            var(isLong ? LLOAD : ILOAD, slot);
-            if (shiftLeft.get(leaf)) {
+        FrameNode frame() {
+            return new FrameNode(F_NEW, headLocals.length, headLocals, belowStack.length, belowStack);
+        }
+
+        /** Leaves bit {@code pos} (0 or 1) of the word local on the stack. */
+        void bitOf(int word, int posSlot) {
+            if (rng.nextBoolean()) {
+                wload(word);
                 ldc(bits - 1);
-                iload(pos);
+                iload(posSlot);
                 insn(ISUB);
-                insn(isLong ? LSHL : ISHL);
+                w(ISHL);
                 ldc(bits - 1);
-                insn(isLong ? LUSHR : IUSHR);
+                w(IUSHR);
                 if (isLong) insn(L2I);
             } else {
-                iload(pos);
-                insn(isLong ? LUSHR : IUSHR);
+                wload(word);
+                iload(posSlot);
+                w(IUSHR);
                 if (isLong) insn(L2I);
                 insn(ICONST_1);
                 insn(IAND);
             }
         }
 
+        /** Stack: bit. Sets bit {@code pos} of the word local, which must be clear (or combine with xor). */
+        void deposit(int word, int posSlot, int combine) {
+            if (isLong) insn(I2L);
+            iload(posSlot);
+            w(ISHL);
+            wload(word);
+            w(combine);
+            wstore(word);
+        }
+
+        int combineOp() {
+            return switch (rng.nextInt(3)) { case 0 -> IXOR; case 1 -> IOR; default -> IADD; };
+        }
+
+        Shape shape(boolean ordered) {
+            int step = ordered || rng.nextBoolean() ? 1 : -1;
+            int origin = bits * (rng.nextInt(2001) - 1000);
+            int from = step == 1 ? origin : origin + bits - 1;
+            int mult = ordered ? 1 : rng.nextInt(bits / 2) * 2 + 1;
+            int offset = ordered ? 0 : rng.nextInt(bits);
+            return new Shape(step, from, from + step * bits, mult, offset);
+        }
+
+        void position(Shape s, int counter, int target, boolean normalize) {
+            iload(counter);
+            if (s.mult() != 1) { ldc(s.mult()); insn(IMUL); }
+            if (s.offset() != 0) { ldc(s.offset()); insn(IADD); }
+            if (normalize) { ldc(bits - 1); insn(IAND); }
+            istore(target);
+        }
+
+        /** The counter must already hold the start value. */
+        void loop(int counter, int to, int step, Runnable body) {
+            var head = new LabelNode();
+            var exit = new LabelNode();
+            boolean topTest = rng.nextBoolean();
+            out.add(head);
+            out.add(frame());
+            if (topTest) {
+                iload(counter);
+                ldc(to);
+                out.add(new JumpInsnNode(IF_ICMPEQ, exit));
+            }
+            body.run();
+            iload(counter);
+            ldc(step);
+            insn(IADD);
+            istore(counter);
+            if (topTest) {
+                out.add(new JumpInsnNode(GOTO, head));
+                out.add(exit);
+                out.add(frame());
+            } else {
+                iload(counter);
+                ldc(to);
+                out.add(new JumpInsnNode(IF_ICMPNE, head));
+            }
+        }
+
+        /** Stack: x, y bits. Leaves the sum or difference bit; tx holds x afterwards. */
+        void addBits(int carry, boolean subtract) {
+            istore(ty);
+            istore(tx);
+            iload(tx); iload(ty); insn(IXOR); istore(tt);
+            iload(tt); iload(carry); insn(IXOR);
+            if (!subtract) {
+                iload(tx); iload(ty); insn(IAND);
+                iload(carry); iload(tt); insn(IAND);
+            } else {
+                iload(tx); insn(ICONST_1); insn(IXOR); iload(ty); insn(IAND);
+                iload(tt); insn(ICONST_1); insn(IXOR); iload(carry); insn(IAND);
+            }
+            insn(IOR);
+            istore(carry);
+        }
+
+        /** Evaluates the bit stream tree at the position in {@code pos}, leaving one bit on the stack. */
         void emit(Node n) {
             if (n.kind < 0) {
-                extract(n);
+                bitOf(slot.get(n), pos);
                 return;
             }
             if (n.left != null) emit(n.left);
-            emit(n.right);
+            if (n.right != null) emit(n.right);
             switch (n.kind) {
                 case AND -> insn(IAND);
                 case OR -> insn(IOR);
                 case XOR -> insn(IXOR);
                 case NEG -> {
-                    int c = carrySlot.get(n);
+                    int c = slot.get(n);
                     istore(ty);
                     iload(ty); iload(c); insn(IXOR);
                     iload(ty); iload(c); insn(IOR); istore(c);
                 }
-                default -> {
-                    int c = carrySlot.get(n);
-                    istore(ty);
-                    istore(tx);
-                    iload(tx); iload(ty); insn(IXOR); istore(tt);
-                    iload(tt); iload(c); insn(IXOR);
-                    if (n.kind == ADD) {
-                        iload(tx); iload(ty); insn(IAND);
-                        iload(c); iload(tt); insn(IAND);
-                    } else {
-                        iload(tx); insn(ICONST_1); insn(IXOR); iload(ty); insn(IAND);
-                        iload(tt); insn(ICONST_1); insn(IXOR); iload(c); insn(IAND);
-                    }
-                    insn(IOR);
-                    istore(c);
+                case ADD, SUB -> addBits(slot.get(n), n.kind == SUB);
+                default -> { // SHL: bit i of the result is bit i - k of the operand, which is already known
+                    if (n.value == 0) return;
+                    int buffer = slot.get(n);
+                    deposit(buffer, pos, IOR);
+                    wload(buffer);
+                    ldc(n.value);
+                    w(ISHL);
+                    iload(pos);
+                    w(IUSHR);
+                    if (isLong) insn(L2I);
+                    insn(ICONST_1);
+                    insn(IAND);
                 }
             }
         }
+
+        void expr(Stage st, boolean ordered) {
+            var s = shape(ordered);
+            int combine = combineOp();
+            ldc(s.from());
+            istore(cnt);
+            loop(cnt, s.to(), s.step(), () -> {
+                position(s, cnt, pos, false);
+                emit(st.root);
+                deposit(slot.get(st.result), pos, combine);
+            });
+        }
+
+        /** Shift and add: for every multiplier bit, add (a << i) into the result with a serial adder. */
+        void multiply(Stage st) {
+            int a = slot.get(st.a), b = slot.get(st.b), x = slot.get(st.result);
+            var s = shape(false);
+            int originInner = bits * (rng.nextInt(2001) - 1000);
+            ldc(s.from());
+            istore(cnt);
+            loop(cnt, s.to(), s.step(), () -> {
+                position(s, cnt, posO, true);
+                bitOf(b, posO);
+                if (isLong) insn(I2L);
+                w(INEG);
+                wload(a);
+                iload(posO);
+                w(ISHL);
+                w(IAND);
+                wstore(addend);
+                insn(ICONST_0);
+                istore(mcarry);
+                iload(posO);
+                ldc(originInner);
+                insn(IADD);
+                istore(cnt2);
+                loop(cnt2, originInner + bits, 1, () -> {
+                    iload(cnt2);
+                    istore(pos);
+                    bitOf(x, pos);
+                    bitOf(addend, pos);
+                    addBits(mcarry, false);
+                    iload(tx);
+                    insn(IXOR); // sum bit xor operand bit: the flip to apply to the accumulator
+                    deposit(x, pos, IXOR);
+                });
+            });
+        }
+
+        void shiftRight(Stage st) {
+            int a = slot.get(st.a), x = slot.get(st.result);
+            var s = shape(false);
+            ldc(s.from());
+            istore(cnt);
+            loop(cnt, s.to(), s.step(), () -> {
+                position(s, cnt, pos, true);
+                iload(pos);
+                ldc(st.shift);
+                insn(IADD);
+                istore(tt);
+                if (st.kind == SHR) { // clamp the source position to the sign bit
+                    iload(tt);
+                    ldc(bits - 1);
+                    insn(ISUB);
+                    istore(tx);
+                    iload(tt);
+                    iload(tx); iload(tx); ldc(31); insn(ISHR); insn(ICONST_M1); insn(IXOR); insn(IAND);
+                    insn(ISUB);
+                    istore(tt);
+                    bitOf(a, tt);
+                } else { // positions past the top read as zero
+                    bitOf(a, tt);
+                    iload(tt); ldc(bits); insn(ISUB); ldc(31); insn(IUSHR);
+                    insn(IAND);
+                }
+                deposit(x, pos, IOR);
+            });
+        }
     }
 
-    private static void collect(Node n, List<Node> stateful) {
-        if (n.kind < 0) return;
-        if (n.left != null) collect(n.left, stateful);
-        collect(n.right, stateful);
-        if (n.kind <= NEG) stateful.add(n);
-    }
-
-    private static boolean carryFree(Node n) {
-        var stateful = new ArrayList<Node>();
-        collect(n, stateful);
-        return stateful.isEmpty();
-    }
-
-    /** Replaces the operations in code[start..end] by a bit loop. Returns the number of locals used. */
+    /** Replaces the operations in code[start..end] by bit loops. Returns the number of locals used. */
     private static int convert(MethodNode m, AbstractInsnNode[] code, int start, Candidate chain, State at,
             int base, SplittableRandom rng) {
         boolean isLong = chain.width() == 2;
-        int bits = isLong ? 64 : 32;
+        var b = new Builder(isLong, rng);
         var leaves = new ArrayList<>(chain.leaves());
-        leaves.sort((a, b) -> Integer.compare(a.key, b.key));
-        var stateful = new ArrayList<Node>();
-        collect(chain.root(), stateful);
-        boolean ordered = !stateful.isEmpty(); // carries need the least significant bit first
+        leaves.sort((x, y) -> Integer.compare(x.key, y.key));
+        var stages = new ArrayList<Stage>();
+        Node out = materialize(lower(chain.root(), stages, b.bits - 1), stages);
 
-        // Local layout, shuffled. Slots of the temporaries stay unset in the loop header frame.
+        var stateful = new ArrayList<Node>();
+        var shifts = new ArrayList<Node>();
+        boolean multiplies = false;
+        var ordered = new IdentityHashMap<Stage, Boolean>();
+        for (var st : stages) {
+            multiplies |= st.type == MUL_STAGE;
+            if (st.type != EXPR_STAGE) continue;
+            int before = stateful.size() + shifts.size();
+            inlineNodes(st.root, stateful, shifts);
+            ordered.put(st, stateful.size() + shifts.size() > before);
+        }
+
+        // Local layout, shuffled. Typed locals are initialized before the first loop, so one frame fits all heads.
         record Var(Object id, int size, Object type) {}
         var vars = new ArrayList<Var>();
-        for (var leaf : leaves) vars.add(new Var(leaf, isLong ? 2 : 1, isLong ? LONG : INTEGER));
-        var result = new Object();
-        var counter = new Object();
-        var position = new Object();
-        vars.add(new Var(result, isLong ? 2 : 1, isLong ? LONG : INTEGER));
-        vars.add(new Var(counter, 1, INTEGER));
-        vars.add(new Var(position, 1, null));
+        Object wordType = isLong ? LONG : INTEGER;
+        int wordSize = isLong ? 2 : 1;
+        for (var leaf : leaves) vars.add(new Var(leaf, wordSize, wordType));
+        for (var st : stages) vars.add(new Var(st.result, wordSize, wordType));
         for (var n : stateful) vars.add(new Var(n, 1, INTEGER));
-        var tmpX = new Object();
-        var tmpY = new Object();
-        var tmpT = new Object();
-        vars.add(new Var(tmpX, 1, null));
-        vars.add(new Var(tmpY, 1, null));
-        vars.add(new Var(tmpT, 1, null));
+        for (var n : shifts) vars.add(new Var(n, wordSize, wordType));
+        var counter = new Object[]{new Object(), new Object(), new Object()};
+        vars.add(new Var(counter[0], 1, INTEGER));
+        if (multiplies) {
+            vars.add(new Var(counter[1], 1, INTEGER));
+            vars.add(new Var(counter[2], 1, INTEGER));
+        }
+        var extra = new Object[]{new Object(), new Object(), new Object(), new Object(), new Object()};
+        vars.add(new Var(extra[0], 1, null)); // pos
+        vars.add(new Var(extra[1], 1, null)); // posO
+        vars.add(new Var(extra[2], 1, null)); // tx
+        vars.add(new Var(extra[3], 1, null)); // ty
+        vars.add(new Var(extra[4], 1, null)); // tt
+        var addendId = new Object();
+        if (multiplies) vars.add(new Var(addendId, wordSize, wordType));
         for (int i = vars.size() - 1; i > 0; i--) java.util.Collections.swap(vars, i, rng.nextInt(i + 1));
 
-        var e = new Emitter(isLong, rng);
         var frameLocals = new Object[at.locals.length + 2 * vars.size()];
         Arrays.fill(frameLocals, TOP);
         System.arraycopy(at.locals, 0, frameLocals, 0, at.locals.length);
-        var slots = new IdentityHashMap<Object, Integer>();
-        int slot = base, last = base;
+        var ids = new IdentityHashMap<Object, Integer>();
+        int next = base, last = base;
         for (var v : vars) {
-            slots.put(v.id(), slot);
-            frameLocals[slot] = v.type() == null ? TOP : v.type();
-            if (v.type() != null) last = slot + v.size();
-            slot += v.size();
+            ids.put(v.id(), next);
+            frameLocals[next] = v.type() == null ? TOP : v.type();
+            if (v.type() != null) last = next + v.size();
+            next += v.size();
         }
-        int total = slot - base;
-        for (var leaf : leaves) {
-            e.leafSlot.put(leaf, slots.get(leaf));
-            e.shiftLeft.put(leaf, rng.nextBoolean());
+        int total = next - base;
+        for (var v : vars) if (v.id() instanceof Node n) b.slot.put(n, ids.get(n));
+        b.cnt = ids.get(counter[0]);
+        if (multiplies) {
+            b.cnt2 = ids.get(counter[1]);
+            b.mcarry = ids.get(counter[2]);
+            b.addend = ids.get(addendId);
         }
-        for (var n : stateful) e.carrySlot.put(n, slots.get(n));
-        e.pos = slots.get(position);
-        e.tx = slots.get(tmpX);
-        e.ty = slots.get(tmpY);
-        e.tt = slots.get(tmpT);
-        int cnt = slots.get(counter), res = slots.get(result);
+        b.pos = ids.get(extra[0]);
+        b.posO = ids.get(extra[1]);
+        b.tx = ids.get(extra[2]);
+        b.ty = ids.get(extra[3]);
+        b.tt = ids.get(extra[4]);
 
         var headLocals = new ArrayList<Object>();
         for (int s = 0; s < last; s++) {
@@ -595,75 +858,30 @@ public final class BitSerial implements Opcodes {
             headLocals.add(o);
             if (wide(o)) s++;
         }
-        var belowStack = new ArrayList<>(at.stack.subList(0, at.stack.size() - chain.external()));
+        b.headLocals = headLocals.toArray();
+        b.belowStack = at.stack.subList(0, at.stack.size() - chain.external()).toArray();
 
-        // Counter: the position is cnt (carry chains) or an odd multiple of cnt plus an offset.
-        int step = ordered || rng.nextBoolean() ? 1 : -1;
-        int origin = bits * (rng.nextInt(2001) - 1000);
-        int from = step == 1 ? origin : origin + bits - 1;
-        int to = from + step * bits;
-        int mult = ordered ? 1 : rng.nextInt(bits / 2) * 2 + 1;
-        int offset = ordered ? 0 : rng.nextInt(bits);
+        for (int k = leaves.size() - 1; k >= 0; k--) b.wstore(b.slot.get(leaves.get(k)));
+        for (var v : vars) {
+            if (v.type() == null || leaves.contains(v.id())) continue;
+            int s = ids.get(v.id());
+            if (v.size() == 2) b.insn(LCONST_0); else b.insn(ICONST_0);
+            b.var(v.size() == 2 ? LSTORE : ISTORE, s);
+        }
+        for (var st : stages) {
+            switch (st.type) {
+                case EXPR_STAGE -> b.expr(st, ordered.get(st));
+                case MUL_STAGE -> b.multiply(st);
+                default -> b.shiftRight(st);
+            }
+        }
+        b.wload(b.slot.get(out));
 
-        int n = leaves.size();
-        var out = e.out;
-        for (int k = n - 1; k >= 0; k--) e.var(isLong ? LSTORE : ISTORE, slots.get(leaves.get(k)));
-        e.insn(isLong ? LCONST_0 : ICONST_0);
-        e.var(isLong ? LSTORE : ISTORE, res);
-        for (var c : stateful) {
-            e.insn(ICONST_0);
-            e.istore(slots.get(c));
-        }
-        e.ldc(from);
-        e.istore(cnt);
-
-        boolean topTest = rng.nextBoolean();
-        var head = new LabelNode();
-        var exit = new LabelNode();
-        out.add(head);
-        out.add(new FrameNode(F_NEW, headLocals.size(), headLocals.toArray(), belowStack.size(), belowStack.toArray()));
-        if (topTest) {
-            e.iload(cnt);
-            e.ldc(to);
-            out.add(new JumpInsnNode(IF_ICMPEQ, exit));
-        }
-        e.iload(cnt);
-        if (mult != 1) {
-            e.ldc(mult);
-            e.insn(IMUL);
-        }
-        if (offset != 0) {
-            e.ldc(offset);
-            e.insn(IADD);
-        }
-        e.istore(e.pos);
-        e.emit(chain.root());
-        if (isLong) e.insn(I2L);
-        e.iload(e.pos);
-        e.insn(isLong ? LSHL : ISHL);
-        e.var(isLong ? LLOAD : ILOAD, res);
-        int[] combine = rng.nextInt(3) == 0 ? new int[]{IXOR, LXOR} : rng.nextBoolean() ? new int[]{IOR, LOR} : new int[]{IADD, LADD};
-        e.insn(isLong ? combine[1] : combine[0]);
-        e.var(isLong ? LSTORE : ISTORE, res);
-        e.iload(cnt);
-        e.ldc(step);
-        e.insn(IADD);
-        e.istore(cnt);
-        if (topTest) {
-            out.add(new JumpInsnNode(GOTO, head));
-            out.add(exit);
-            out.add(new FrameNode(F_NEW, headLocals.size(), headLocals.toArray(), belowStack.size(), belowStack.toArray()));
-        } else {
-            e.iload(cnt);
-            e.ldc(to);
-            out.add(new JumpInsnNode(IF_ICMPNE, head));
-        }
-        e.var(isLong ? LLOAD : ILOAD, res);
-
-        m.instructions.insertBefore(code[chain.end()], out);
+        m.instructions.insertBefore(code[chain.end()], b.out);
         for (int j = start; j <= chain.end(); j++) {
             if (opKind(code[j].getOpcode()) >= 0) m.instructions.remove(code[j]);
         }
+        for (int j : chain.dropped()) m.instructions.remove(code[j]);
         return total;
     }
 }
