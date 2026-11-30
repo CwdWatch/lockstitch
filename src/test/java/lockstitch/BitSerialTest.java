@@ -1,0 +1,164 @@
+package lockstitch;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.UnaryOperator;
+import lockstitch.fixtures.BitMath;
+import lockstitch.fixtures.VmMath;
+import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
+
+class BitSerialTest {
+    private static final int[] INTS = {0, 1, -1, 2, 7, 13, 255, -128, 40000,
+            Integer.MAX_VALUE, Integer.MIN_VALUE, 0x12345678, -0x7654321};
+    private static final long[] LONGS = {0, 1, -1, 5, Long.MAX_VALUE, Long.MIN_VALUE, 0x123456789ABCDEFL,
+            -0x7654321FEDCBAL, Integer.MIN_VALUE, 1L << 32};
+    private static final List<Class<?>> FIXTURES = List.of(BitMath.class, VmMath.class);
+
+    private static String name(Class<?> c) {
+        return Type.getInternalName(c);
+    }
+
+    private static byte[] bytes(Class<?> c) throws Exception {
+        try (var in = c.getResourceAsStream(c.getSimpleName() + ".class")) {
+            return in.readAllBytes();
+        }
+    }
+
+    private static Map<String, byte[]> originals() throws Exception {
+        var map = new LinkedHashMap<String, byte[]>();
+        for (var c : FIXTURES) map.put(name(c), bytes(c));
+        return map;
+    }
+
+    /** Defines the fixtures in a fresh loader; the verifier runs on them (-Xverify:all). */
+    private static Map<String, Class<?>> load(Map<String, byte[]> classes) throws Exception {
+        var loader = new ClassLoader(BitSerialTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String n, boolean resolve) throws ClassNotFoundException {
+                var bytes = classes.get(n.replace('.', '/'));
+                if (bytes == null) return super.loadClass(n, resolve);
+                Class<?> c = findLoadedClass(n);
+                return c != null ? c : defineClass(n, bytes, 0, bytes.length);
+            }
+        };
+        var result = new LinkedHashMap<String, Class<?>>();
+        for (var n : classes.keySet()) result.put(n, Class.forName(n.replace('/', '.'), true, loader));
+        return result;
+    }
+
+    private static Object[] argsFor(Class<?>[] types, int i) {
+        var args = new Object[types.length];
+        for (int k = 0; k < types.length; k++) {
+            int pick = Math.floorMod(i * 31 + k * 17, 1 << 20);
+            if (types[k] == int.class) args[k] = INTS[pick % INTS.length];
+            else if (types[k] == long.class) args[k] = LONGS[pick % LONGS.length];
+            else args[k] = "s" + pick % 5;
+        }
+        return args;
+    }
+
+    private static Object call(Method m, Object[] args) throws Exception {
+        try {
+            return m.invoke(null, args);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            return e.getCause().getClass(); // exceptions must match too
+        }
+    }
+
+    private static void assertSameBehavior(Map<String, Class<?>> transformed) throws Exception {
+        for (var c : FIXTURES) {
+            var copy = transformed.get(name(c));
+            for (Method m : c.getDeclaredMethods()) {
+                if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+                Method t = copy.getDeclaredMethod(m.getName(), m.getParameterTypes());
+                boolean small = m.getName().equals("fact") || m.getName().equals("sumSquares") || m.getName().equals("loop");
+                for (int i = 0; i < 400; i++) {
+                    var args = argsFor(m.getParameterTypes(), i);
+                    if (small) args[0] = ((Integer) args[0]) & 15;
+                    assertEquals(call(m, args), call(t, args), m.getName() + java.util.Arrays.deepToString(args));
+                }
+            }
+        }
+        var ctor = transformed.get(name(BitMath.class)).getConstructor(int.class, int.class);
+        for (int a : INTS) {
+            for (int b : INTS) assertEquals(new BitMath(a, b).base(), baseOf(ctor, a, b));
+        }
+    }
+
+    private static int baseOf(java.lang.reflect.Constructor<?> ctor, int a, int b) throws Exception {
+        Object o = ctor.newInstance(a, b);
+        return (int) o.getClass().getMethod("base").invoke(o);
+    }
+
+    private static int count(Map<String, byte[]> classes, String owner, int... opcodes) {
+        var node = new ClassNode();
+        new ClassReader(classes.get(owner)).accept(node, 0);
+        var wanted = new HashSet<Integer>();
+        for (int o : opcodes) wanted.add(o);
+        int n = 0;
+        for (var m : node.methods) for (var in : m.instructions) if (wanted.contains(in.getOpcode())) n++;
+        return n;
+    }
+
+    @Test
+    void transformedClassesMatchOriginalsAcrossSeeds() throws Exception {
+        for (int seed = 0; seed < 12; seed++) {
+            assertSameBehavior(load(BitSerial.transform(originals(), seed)));
+        }
+    }
+
+    @Test
+    void outputIsDeterministicAndVariesWithSeed() throws Exception {
+        var a = BitSerial.transform(originals(), 1);
+        var b = BitSerial.transform(originals(), 1);
+        var c = BitSerial.transform(originals(), 2);
+        String key = name(BitMath.class);
+        assertArrayEquals(a.get(key), b.get(key));
+        assertFalse(java.util.Arrays.equals(a.get(key), c.get(key)));
+    }
+
+    @Test
+    void chainsShareOneLoop() throws Exception {
+        // chain(a,b,c,d): four leaves, three operations. Count loop back edges in that method only.
+        int minimum = Integer.MAX_VALUE;
+        for (int seed = 0; seed < 16; seed++) {
+            var node = new ClassNode();
+            new ClassReader(BitSerial.transform(originals(), seed).get(name(BitMath.class))).accept(node, 0);
+            var m = node.methods.stream().filter(x -> x.name.equals("chain")).findFirst().orElseThrow();
+            int loops = 0;
+            for (var in : m.instructions) if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
+            if (loops > 0) minimum = Math.min(minimum, loops);
+            assertTrue(loops <= 3, "loops: " + loops);
+        }
+        assertEquals(1, minimum);
+    }
+
+    private static final Map<String, UnaryOperator<Map<String, byte[]>>> PASSES = Map.of(
+            "bit", m -> BitSerial.transform(m, 5),
+            "key", m -> KeyThreading.transform(m, 9),
+            "lower", m -> Lowering.transform(m).classes());
+
+    @Test
+    void composesWithLoweringAndKeyThreadingInAnyOrder() throws Exception {
+        var orders = List.of(
+                List.of("bit", "lower"), List.of("lower", "bit"),
+                List.of("bit", "key"), List.of("key", "bit"),
+                List.of("lower", "key", "bit"), List.of("bit", "lower", "key"),
+                List.of("key", "bit", "lower"), List.of("bit", "key", "bit"));
+        for (var order : orders) {
+            var classes = originals();
+            for (var pass : order) classes = new LinkedHashMap<>(PASSES.get(pass).apply(classes));
+            assertSameBehavior(load(classes));
+        }
+    }
+}
