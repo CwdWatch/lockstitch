@@ -78,23 +78,25 @@ final class KeyMethod {
         boolean keyed = keyedName != null;
         MethodNode body = keyed ? moveBodyToImplementation(seed) : original;
         var rng = new Random(((long) seed << 32) ^ (owner.name + '.' + original.name + original.desc).hashCode());
-        var flow = new KeyFlow(body, bodyKey, rng, outgoing.keySet(), stub);
+        var outliner = new IntegralConstants.Outliner(owner);
+        var flow = new KeyFlow(body, bodyKey, rng, outgoing.keySet(), stub, outliner);
         var arithmetic = new ArrayList<AbstractInsnNode>();
         if (mba) for (var insn : body.instructions) if (Mba.isRewritable(insn)) arithmetic.add(insn);
 
-        IntegralConstants.encode(body, flow::source, flow::level, rng);
+        IntegralConstants.encode(body, flow::source, flow::level, rng, outliner);
         int[] callStack = {0};
         outgoing.forEach((call, target) -> {
             var argument = new InsnList();
             callStack[0] = Math.max(callStack[0], IntegralConstants.decode(argument, target.incomingFrom(this, seed),
-                    false, flow.source(call), rng, flow.level(call)));
+                    false, flow.source(call), rng, flow.level(call), outliner));
             body.instructions.insertBefore(call, argument);
             call.name = target.keyedName;
             call.desc = target.keyedDescriptor;
         });
         body.maxStack += callStack[0];
         flow.apply(keyed ? argumentSlots(original) : -1, seed, bits, delta);
-        if (!arithmetic.isEmpty()) Mba.rewriteArithmetic(body, arithmetic, body.maxLocals, flow.keySlot, rng, flow::hot);
+        if (!arithmetic.isEmpty()) Mba.rewriteArithmetic(owner, body, arithmetic, flow.keySlot, rng, flow::hot,
+                outliner);
     }
 
     private MethodNode moveBodyToImplementation(int seed) {

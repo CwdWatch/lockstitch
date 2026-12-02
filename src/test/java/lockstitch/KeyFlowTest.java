@@ -1,15 +1,24 @@
 package lockstitch;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.objectweb.asm.Opcodes.*;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import lockstitch.fixtures.FlowMix;
 import lockstitch.fixtures.VmMath;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.JumpInsnNode;
+import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.MethodNode;
 
 class KeyFlowTest {
     private static final Class<?>[] FIXTURES = {FlowMix.class, VmMath.class};
@@ -76,4 +85,34 @@ class KeyFlowTest {
         }
         assertEquals(6, checked);
     }
+
+    @Test
+    void estimatedSizeAboveFortyThousandStillUsesBlockKeys() {
+        var owner = new ClassNode();
+        owner.name = "lockstitch/LargeFlow";
+        var method = new MethodNode(ACC_PRIVATE | ACC_STATIC, "large", "(I)I", null, null);
+        owner.methods.add(method);
+        for (int i = 0; i < 500; i++) {
+            method.instructions.add(new InsnNode(ICONST_0));
+            method.instructions.add(new InsnNode(POP));
+        }
+        var target = new LabelNode();
+        method.instructions.add(new org.objectweb.asm.tree.VarInsnNode(ILOAD, 0));
+        method.instructions.add(new JumpInsnNode(IFEQ, target));
+        method.instructions.add(new InsnNode(ICONST_1));
+        method.instructions.add(new InsnNode(IRETURN));
+        method.instructions.add(target);
+        method.instructions.add(new FrameNode(F_NEW, 1, new Object[]{INTEGER}, 0, new Object[0]));
+        method.instructions.add(new InsnNode(ICONST_2));
+        method.instructions.add(new InsnNode(IRETURN));
+        method.maxStack = 1;
+        method.maxLocals = 1;
+
+        var outliner = new IntegralConstants.Outliner(owner);
+        var flow = new KeyFlow(method, 123, new Random(4), Set.of(), false, outliner);
+        assertFalse(flow.flat, "estimated bytecode size is not a semantic/frame hazard");
+        flow.apply(-1, 7, 0, 116);
+        assertTrue(method.maxLocals >= 2);
+    }
+
 }

@@ -19,6 +19,7 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.LdcInsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
@@ -307,7 +308,6 @@ public final class Mba {
 
     // ---- bytecode rewriting ------------------------------------------------------------
 
-    private static final int INSN_BUDGET = 12000;
     private static final int MAX_DEPTH = 4;
 
     private static Kind kindOf(int op) {
@@ -325,46 +325,64 @@ public final class Mba {
         return kindOf(insn.getOpcode()) != null;
     }
 
+    private static boolean uses(Expr expression, int variable) {
+        if (expression instanceof Var v) return v.index() == variable;
+        if (expression instanceof Bin b) return uses(b.left(), variable) || uses(b.right(), variable);
+        return false;
+    }
+
     /**
-     * Replaces each rewritable site by an MBA over scratch locals tmp..tmp+3. {@code keySlot >= 0}
-     * adds that int local as a third live variable. Returns the stack depth that was needed.
+     * Replaces each site by a call to a private static helper. A keyed helper takes the live int key as
+     * its last argument; the two arithmetic operands remain in their original JVM stack order.
      */
-    static int rewriteArithmetic(MethodNode method, Collection<AbstractInsnNode> sites, int tmp, int keySlot,
-            Random rng, Predicate<AbstractInsnNode> hot) {
-        int depth = 0;
+    static void rewriteArithmetic(ClassNode owner, MethodNode method, Collection<AbstractInsnNode> sites,
+            int keySlot, Random rng, Predicate<AbstractInsnNode> hot, IntegralConstants.Outliner outliner) {
+        int extraStack = 0;
         for (AbstractInsnNode insn : sites) {
-            if (method.instructions.size() > INSN_BUDGET) break;
             int op = insn.getOpcode();
             Kind kind = kindOf(op);
             boolean wide = op == LADD || op == LSUB || op == LXOR || op == LAND || op == LOR;
             int vars = keySlot >= 0 ? 3 : 2;
             boolean cheap = hot.test(insn);
-            Expr e = null;
-            for (int attempt = 0; attempt < 8 && (e == null || e.depth() > MAX_DEPTH); attempt++) {
-                e = linear(kind, vars, rng, cheap ? 1 : 2, cheap ? 2 : 4);
+            Expr expression = null;
+            for (int attempt = 0; attempt < 32 && (expression == null || expression.depth() > MAX_DEPTH
+                    || keySlot >= 0 && !uses(expression, 2)); attempt++) {
+                expression = linear(kind, vars, rng, cheap ? 1 : 2, cheap ? 2 : 4);
             }
-            int store = wide ? LSTORE : ISTORE, load = wide ? LLOAD : ILOAD;
-            InsnList code = new InsnList();
-            code.add(new VarInsnNode(store, tmp + 2));
-            code.add(new VarInsnNode(store, tmp));
-            e.emit(code, wide, (out, index, w) -> {
+            if (keySlot >= 0 && !uses(expression, 2)) {
+                expression = new Bin('+', expression, new Bin('-', new Var(2), new Var(2)));
+            }
+
+            InsnList helperCode = new InsnList();
+            int operandSlots = wide ? 2 : 1;
+            Expr emitted = expression;
+            emitted.emit(helperCode, wide, (out, index, w) -> {
                 if (index < 2) {
-                    out.add(new VarInsnNode(load, tmp + 2 * index));
+                    out.add(new VarInsnNode(wide ? LLOAD : ILOAD, index * operandSlots));
                 } else {
-                    out.add(new VarInsnNode(ILOAD, keySlot));
+                    out.add(new VarInsnNode(ILOAD, 2 * operandSlots));
                     if (w) out.add(new InsnNode(I2L));
                 }
             });
-            depth = Math.max(depth, (wide ? 2 : 1) * (e.depth() + 1));
-            method.instructions.insertBefore(insn, code);
+            helperCode.add(new InsnNode(wide ? LRETURN : IRETURN));
+            String descriptor = wide ? (keySlot >= 0 ? "(JJI)J" : "(JJ)J")
+                    : (keySlot >= 0 ? "(III)I" : "(II)I");
+            MethodInsnNode call = outliner.add("mba", descriptor, helperCode,
+                    operandSlots * (emitted.depth() + 1), 2 * operandSlots + (keySlot >= 0 ? 1 : 0));
+
+            InsnList callerCode = new InsnList();
+            if (keySlot >= 0) {
+                callerCode.add(new VarInsnNode(ILOAD, keySlot));
+                extraStack = 1;
+            }
+            callerCode.add(call);
+            method.instructions.insertBefore(insn, callerCode);
             method.instructions.remove(insn);
         }
-        method.maxLocals = Math.max(method.maxLocals, tmp + 4);
-        method.maxStack = Math.min(65535, method.maxStack + depth);
-        return depth;
+        method.maxStack = Math.min(65535, method.maxStack + extraStack);
     }
 
-    /** Rewrites int and long add, sub, xor, and, or in every method with code. */
+    /** Rewrites int and long add, sub, xor, and, or in every original method with code. */
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
         var output = new LinkedHashMap<String, byte[]>();
         for (var entry : new TreeMap<>(classes).entrySet()) {
@@ -374,13 +392,16 @@ public final class Mba {
                 throw new IllegalArgumentException("Expected " + entry.getKey() + " but class declares " + owner.name);
             }
             boolean changed = false;
-            for (var m : owner.methods) {
-                if ((m.access & (ACC_NATIVE | ACC_ABSTRACT)) != 0) continue;
+            var originals = new ArrayList<MethodNode>(owner.methods);
+            var outliner = new IntegralConstants.Outliner(owner);
+            for (var method : originals) {
+                if ((method.access & (ACC_NATIVE | ACC_ABSTRACT)) != 0) continue;
                 var sites = new ArrayList<AbstractInsnNode>();
-                for (var insn : m.instructions) if (isRewritable(insn)) sites.add(insn);
+                for (var insn : method.instructions) if (isRewritable(insn)) sites.add(insn);
                 if (sites.isEmpty()) continue;
-                var rng = new Random(((long) seed << 32) ^ (owner.name + '.' + m.name + m.desc).hashCode() ^ 0x4D4241L);
-                rewriteArithmetic(m, sites, m.maxLocals, -1, rng, insn -> false);
+                var rng = new Random(((long) seed << 32)
+                        ^ (owner.name + '.' + method.name + method.desc).hashCode() ^ 0x4D4241L);
+                rewriteArithmetic(owner, method, sites, -1, rng, insn -> false, outliner);
                 changed = true;
             }
             if (!changed) {

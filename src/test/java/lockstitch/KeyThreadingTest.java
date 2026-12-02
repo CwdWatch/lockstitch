@@ -136,7 +136,7 @@ public class KeyThreadingTest {
             // Each literal method is the only static no-arg method with its return type.
             var impl = Arrays.stream(entry.getDeclaredMethods())
                     .filter(m -> m.isSynthetic() && Modifier.isStatic(m.getModifiers())
-                            && m.getReturnType() == original.getReturnType()
+                            && !Modifier.isPrivate(m.getModifiers()) && m.getReturnType() == original.getReturnType()
                             && Arrays.equals(m.getParameterTypes(), new Class<?>[] {int.class}))
                     .findFirst().orElseThrow();
             impl.setAccessible(true);
@@ -150,7 +150,7 @@ public class KeyThreadingTest {
         int seed = 805;
         var box = loader(seed).loadClass(KeyBox.class.getName());
         var forward = Arrays.stream(box.getDeclaredMethods())
-                .filter(m -> m.isSynthetic() && m.getReturnType() == int.class
+                .filter(m -> m.isSynthetic() && !Modifier.isPrivate(m.getModifiers()) && m.getReturnType() == int.class
                         && Arrays.equals(m.getParameterTypes(), new Class<?>[] {int.class}))
                 .findFirst().orElseThrow();
         forward.setAccessible(true);
