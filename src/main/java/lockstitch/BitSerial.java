@@ -60,21 +60,10 @@ public final class BitSerial implements Opcodes {
 
     /** Both maps use JVM internal names. Methods that cannot be analysed are left unchanged. */
     public static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed) {
-        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET, Selection.ALL);
+        return transform(classes, seed, Selection.ALL);
     }
 
     static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, Selection selection) {
-        return transform(classes, seed, METHOD_BUDGET, CLASS_BUDGET, selection);
-    }
-
-    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, int methodBudget,
-            int classBudgetSize) {
-        return transform(classes, seed, methodBudget, classBudgetSize, Selection.ALL);
-    }
-
-    /** Budgets bound the instructions added to a method and to a whole class. */
-    static Map<String, byte[]> transform(Map<String, byte[]> classes, int seed, int methodBudget,
-            int classBudgetSize, Selection selection) {
         var output = new LinkedHashMap<String, byte[]>();
         classes.forEach((name, bytes) -> {
             var node = new ClassNode();
@@ -84,12 +73,12 @@ public final class BitSerial implements Opcodes {
                 return;
             }
             boolean changed = false;
-            int[] classBudget = {classBudgetSize};
-            for (var method : node.methods) {
+            var originalMethods = new ArrayList<>(node.methods);
+            var names = new HelperNames(originalMethods);
+            for (var method : originalMethods) {
                 if (!selection.allows(node.name, method, Pass.BITSERIAL)) continue;
                 long mixed = ((long) seed << 32) ^ (node.name + '.' + method.name + method.desc).hashCode();
-                changed |= rewrite(node, method, new SplittableRandom(mixed * 0x9E3779B97F4A7C15L), classBudget,
-                        methodBudget);
+                changed |= rewrite(node, method, new SplittableRandom(mixed * 0x9E3779B97F4A7C15L), names);
             }
             if (!changed) {
                 output.put(name, bytes);
@@ -100,6 +89,22 @@ public final class BitSerial implements Opcodes {
             output.put(name, writer.toByteArray());
         });
         return output;
+    }
+
+    /** Allocates pass-specific names without relying on descriptors being unique. */
+    private static final class HelperNames {
+        private final Set<String> used = new HashSet<>();
+        private int next;
+
+        HelperNames(List<MethodNode> methods) {
+            for (var method : methods) used.add(method.name);
+        }
+
+        String allocate() {
+            String name;
+            do name = "$lockstitch$bits$" + next++; while (!used.add(name));
+            return name;
+        }
     }
 
     // ---- chain discovery -------------------------------------------------------------
@@ -432,11 +437,7 @@ public final class BitSerial implements Opcodes {
 
     // ---- rewriting ---------------------------------------------------------------------
 
-    /** Added instructions allowed per method and per class (the lowered stream of a class must stay below 64 KiB). */
-    static final int METHOD_BUDGET = 3000, CLASS_BUDGET = 9000;
-
-    private static boolean rewrite(ClassNode owner, MethodNode m, SplittableRandom rng, int[] classBudget,
-            int methodBudget) {
+    private static boolean rewrite(ClassNode owner, MethodNode m, SplittableRandom rng, HelperNames names) {
         if (m.instructions.size() == 0 || (m.access & (ACC_ABSTRACT | ACC_NATIVE)) != 0) return false;
         for (var in : m.instructions.toArray()) {
             if (in instanceof IincInsnNode inc) { // x += c is an addition too
@@ -487,8 +488,7 @@ public final class BitSerial implements Opcodes {
             }
         }
 
-        int base = m.maxLocals, used = 0;
-        int[] left = {methodBudget};
+        boolean changed = false;
         for (int i = 0; i < code.length; ) {
             var at = before.get(code[i]);
             if (at == null || at.hasUninitialized()
@@ -498,20 +498,13 @@ public final class BitSerial implements Opcodes {
             }
             var cands = find(code, i, at, targets);
             int end = -1;
-            for (int c = cands.size() - 1; c >= 0 && end < 0; c--) { // longest chain that fits the budget
-                int size = convert(m, code, i, cands.get(c), at, base, rng, Math.min(left[0], classBudget[0]));
-                if (size >= 0) {
-                    used = Math.max(used, size >> 16);
-                    left[0] -= size & 0xFFFF;
-                    classBudget[0] -= size & 0xFFFF;
-                    end = cands.get(c).end();
-                }
+            for (int c = cands.size() - 1; c >= 0 && end < 0; c--) {
+                if (helperize(owner, m, code, i, cands.get(c), rng, names)) end = cands.get(c).end();
             }
+            if (end >= 0) changed = true;
             i = end < 0 ? i + 1 : end + 1;
         }
-        if (used == 0) return false;
-        m.maxLocals = base + used;
-        return true;
+        return changed;
     }
 
     private static final int EXPR_STAGE = 0, MUL_STAGE = 1, SHIFT_STAGE = 2;
@@ -840,13 +833,34 @@ public final class BitSerial implements Opcodes {
         }
     }
 
-    /** Replaces the operations in code[start..end] by bit loops. Returns -1 over budget, else locals used << 16 | instructions added. */
-    private static int convert(MethodNode m, AbstractInsnNode[] code, int start, Candidate chain, State at,
-            int base, SplittableRandom rng, int budget) {
+    // The JVM permits 255 parameter slots, but keep headroom for future helper changes.
+    private static final int HELPER_PARAMETER_SLOTS = 240;
+    // A complete one-method probe class is larger than its Code attribute, so this is a conservative 60 KiB bound.
+    private static final int HELPER_CLASSFILE_BYTES = 60_000;
+
+    /** Builds a closed same-owner helper, then replaces the source operations with one call atomically. */
+    private static boolean helperize(ClassNode owner, MethodNode caller, AbstractInsnNode[] code, int start,
+            Candidate chain, SplittableRandom rng, HelperNames names) {
         boolean isLong = chain.width() == 2;
         var b = new Builder(isLong, rng);
         var leaves = new ArrayList<>(chain.leaves());
         leaves.sort((x, y) -> Integer.compare(x.key, y.key));
+
+        var argumentTypes = new Type[leaves.size()];
+        int parameterSlots = 0;
+        for (int i = 0; i < leaves.size(); i++) {
+            var leaf = leaves.get(i);
+            Type type = leaf.countOnly ? Type.INT_TYPE : isLong ? Type.LONG_TYPE : Type.INT_TYPE;
+            argumentTypes[i] = type;
+            b.slot.put(leaf, parameterSlots);
+            parameterSlots += type.getSize();
+        }
+        // A shorter candidate may still fit and becomes a semantic stage for the rest of the expression.
+        if (parameterSlots > HELPER_PARAMETER_SLOTS) return false;
+
+        String desc = Type.getMethodDescriptor(isLong ? Type.LONG_TYPE : Type.INT_TYPE, argumentTypes);
+        var helper = new MethodNode(ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC, "$lockstitch$bits$probe", desc,
+                null, null);
         var stages = new ArrayList<Stage>();
         Node out = materialize(lower(chain.root(), stages, b.bits - 1), stages);
 
@@ -862,12 +876,11 @@ public final class BitSerial implements Opcodes {
             ordered.put(st, stateful.size() + shifts.size() > before);
         }
 
-        // Local layout, shuffled. Typed locals are initialized before the first loop, so one frame fits all heads.
+        // Parameter slots hold the leaves. All generated loop state is private to the helper.
         record Var(Object id, int size, Object type) {}
         var vars = new ArrayList<Var>();
         Object wordType = isLong ? LONG : INTEGER;
         int wordSize = isLong ? 2 : 1;
-        for (var leaf : leaves) vars.add(leaf.countOnly ? new Var(leaf, 1, INTEGER) : new Var(leaf, wordSize, wordType));
         for (var st : stages) vars.add(new Var(st.result, wordSize, wordType));
         for (var n : stateful) vars.add(new Var(n, 1, INTEGER));
         for (var n : shifts) vars.add(new Var(n, wordSize, wordType));
@@ -887,18 +900,21 @@ public final class BitSerial implements Opcodes {
         if (multiplies) vars.add(new Var(addendId, wordSize, wordType));
         for (int i = vars.size() - 1; i > 0; i--) java.util.Collections.swap(vars, i, rng.nextInt(i + 1));
 
-        var frameLocals = new Object[at.locals.length + 2 * vars.size()];
+        var frameLocals = new Object[parameterSlots + 2 * vars.size()];
         Arrays.fill(frameLocals, TOP);
-        System.arraycopy(at.locals, 0, frameLocals, 0, at.locals.length);
+        int parameter = 0;
+        for (Type type : argumentTypes) {
+            frameLocals[parameter] = type == Type.LONG_TYPE ? LONG : INTEGER;
+            parameter += type.getSize();
+        }
         var ids = new IdentityHashMap<Object, Integer>();
-        int next = base, last = base;
+        int next = parameterSlots, last = parameterSlots;
         for (var v : vars) {
             ids.put(v.id(), next);
             frameLocals[next] = v.type() == null ? TOP : v.type();
             if (v.type() != null) last = next + v.size();
             next += v.size();
         }
-        int total = next - base;
         for (var v : vars) if (v.id() instanceof Node n) b.slot.put(n, ids.get(n));
         b.cnt = ids.get(counter[0]);
         if (multiplies) {
@@ -919,17 +935,13 @@ public final class BitSerial implements Opcodes {
             if (wide(o)) s++;
         }
         b.headLocals = headLocals.toArray();
-        b.belowStack = at.stack.subList(0, at.stack.size() - chain.external()).toArray();
+        b.belowStack = new Object[0];
 
-        for (int k = leaves.size() - 1; k >= 0; k--) {
-            var leaf = leaves.get(k);
-            if (leaf.countOnly) b.istore(b.slot.get(leaf)); else b.wstore(b.slot.get(leaf));
-        }
         for (var v : vars) {
-            if (v.type() == null || leaves.contains(v.id())) continue;
-            int s = ids.get(v.id());
+            if (v.type() == null) continue;
+            int slot = ids.get(v.id());
             if (v.size() == 2) b.insn(LCONST_0); else b.insn(ICONST_0);
-            b.var(v.size() == 2 ? LSTORE : ISTORE, s);
+            b.var(v.size() == 2 ? LSTORE : ISTORE, slot);
         }
         for (var st : stages) {
             switch (st.type) {
@@ -939,14 +951,37 @@ public final class BitSerial implements Opcodes {
             }
         }
         b.wload(b.slot.get(out));
+        b.insn(isLong ? LRETURN : IRETURN);
+        helper.instructions.add(b.out);
+        helper.maxLocals = next;
 
-        int added = b.out.size();
-        if (added > budget) return -1;
-        m.instructions.insertBefore(code[chain.end()], b.out);
+        if (!fitsInHelper(owner.version, helper)) return false;
+        helper.name = names.allocate();
+        owner.methods.add(helper);
+        caller.instructions.insertBefore(code[chain.end()],
+                new MethodInsnNode(INVOKESTATIC, owner.name, helper.name, helper.desc, false));
         for (int j = start; j <= chain.end(); j++) {
-            if (opKind(code[j].getOpcode()) >= 0) m.instructions.remove(code[j]);
+            if (opKind(code[j].getOpcode()) >= 0) caller.instructions.remove(code[j]);
         }
-        for (int j : chain.dropped()) m.instructions.remove(code[j]);
-        return (total << 16) | added;
+        for (int j : chain.dropped()) caller.instructions.remove(code[j]);
+        return true;
     }
+
+    /** Rejects a site before touching its caller if the helper is near the Code limit. */
+    private static boolean fitsInHelper(int version, MethodNode helper) {
+        var probe = new ClassNode();
+        probe.version = version;
+        probe.access = ACC_FINAL;
+        probe.name = "lockstitch/$BitSerial$Probe";
+        probe.superName = "java/lang/Object";
+        probe.methods.add(helper);
+        try {
+            var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+            probe.accept(writer);
+            return writer.toByteArray().length < HELPER_CLASSFILE_BYTES;
+        } catch (org.objectweb.asm.MethodTooLargeException e) {
+            return false;
+        }
+    }
+
 }
