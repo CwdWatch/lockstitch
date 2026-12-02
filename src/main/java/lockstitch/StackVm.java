@@ -1,13 +1,14 @@
 package lockstitch;
 
-import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * Template of the stack VM interpreter. Lowering encodes streams for it; {@link VmRuntime} turns
  * it into a per-build class (permuted opcodes, seeded constants, MBA variants, decoy handlers).
  *
  * Stream format: opcode byte, then a 4-byte little-endian operand for operand ops (8 bytes for
- * PUSHL). Every opcode byte and operand is xored with the rolling key rk, which is updated after
+ * PUSHL). ENTER packs the local count in its low 16 bits and operand reserve in its high 16 bits.
+ * Every opcode byte and operand is xored with the rolling key rk, which is updated after
  * each handler from the decoded opcode and operand. Jump and call targets, and method entries,
  * restart rk from {@link #at}; RET restores the key saved by CALL.
  */
@@ -103,12 +104,39 @@ public final class StackVm {
         return (c[p] & 0xFF) | (c[p + 1] & 0xFF) << 8 | (c[p + 2] & 0xFF) << 16 | (c[p + 3] & 0xFF) << 24;
     }
 
+    private static int oneMore(int index) {
+        if (index < 0 || index >= Integer.MAX_VALUE - 8) throw new IllegalStateException("VM stack overflow");
+        return index + 1;
+    }
+
+    private static int grownLength(int current, int needed) {
+        if (needed < 0 || needed > Integer.MAX_VALUE - 8) throw new IllegalStateException("VM stack overflow");
+        int next = Math.max(16, current);
+        while (next < needed) {
+            long grown = next + (next >> 1) + 1L;
+            next = (int) Math.min(Integer.MAX_VALUE - 8L, grown);
+            if (next < needed && next == Integer.MAX_VALUE - 8) throw new IllegalStateException("VM stack overflow");
+        }
+        return next;
+    }
+
+    private static long[] values(long[] values, int needed) {
+        return needed <= values.length ? values : Arrays.copyOf(values, grownLength(values.length, needed));
+    }
+
+    private static int[] frames(int[] frames, int needed) {
+        return needed <= frames.length ? frames : Arrays.copyOf(frames, grownLength(frames.length, needed));
+    }
+
+    private static long[] frames(long[] frames, int needed) {
+        return needed <= frames.length ? frames : Arrays.copyOf(frames, grownLength(frames.length, needed));
+    }
+
     /** Entry point for lowered method bodies. Arguments sit below the frame, as for CALL. */
-    public static long exec(String text, int entry, long[] args, long seed) {
-        byte[] code = text.getBytes(StandardCharsets.ISO_8859_1);
-        long[] stack = new long[8192];
-        int[] retPcs = new int[1024], savedFps = new int[1024];
-        long[] savedKeys = new long[1024];
+    public static long exec(byte[] code, int entry, long[] args, long seed) {
+        long[] stack = new long[grownLength(0, args.length)];
+        int[] retPcs = new int[16], savedFps = new int[16];
+        long[] savedKeys = new long[16];
         System.arraycopy(args, 0, stack, 0, args.length);
         int pc = X(entry, (int) (seed >>> 32));
         int sp = args.length, fp = sp, csp = 0;
@@ -121,18 +149,21 @@ public final class StackVm {
                 case NOP: rk = step(rk, p, 0L, G, M1, M2); break;
                 case PUSH:
                     v = X(i4(code, pc), (int) (rk >>> 32)); pc += 4;
+                    stack = values(stack, oneMore(sp));
                     stack[sp++] = v;
                     if (!T(stack[sp - 1], rk)) sp = (int) rk;
                     rk = step(rk, p, v, G, M1, M2); break;
                 case PUSHL:
                     v = X(i4(code, pc), (int) (rk >>> 32));
                     w = (long) X(i4(code, pc + 4), (int) (rk >>> 16)) << 32 | (v & 0xFFFFFFFFL); pc += 8;
+                    stack = values(stack, oneMore(sp));
                     stack[sp++] = w;
                     rk = step(rk, p, w, G, M1, M2); break;
                 case POP: sp--; rk = step(rk, p, 0L, G, M1, M2); break;
-                case DUP: stack[sp] = stack[sp - 1]; sp++; rk = step(rk, p, 0L, G, M1, M2); break;
+                case DUP: stack = values(stack, oneMore(sp)); stack[sp] = stack[sp - 1]; sp++; rk = step(rk, p, 0L, G, M1, M2); break;
                 case LOAD:
                     v = X(i4(code, pc), (int) (rk >>> 32)); pc += 4;
+                    stack = values(stack, oneMore(sp));
                     stack[sp++] = stack[fp + v];
                     if (!T(stack[sp - 1], rk)) fp = (int) rk;
                     rk = step(rk, p, v, G, M1, M2); break;
@@ -180,6 +211,9 @@ public final class StackVm {
                 // CALL target: arguments are already on the stack, at fp-1, fp-2, ...
                 case CALL:
                     v = X(i4(code, pc), (int) (rk >>> 32)); pc += 4;
+                    retPcs = frames(retPcs, oneMore(csp));
+                    savedFps = frames(savedFps, oneMore(csp));
+                    savedKeys = frames(savedKeys, oneMore(csp));
                     retPcs[csp] = pc;
                     savedFps[csp] = fp;
                     savedKeys[csp] = step(rk, p, v, G, M1, M2);
@@ -205,7 +239,11 @@ public final class StackVm {
                     break;
                 case ENTER:
                     v = X(i4(code, pc), (int) (rk >>> 32)); pc += 4;
-                    sp = fp + v; rk = step(rk, p, v, G, M1, M2); break;
+                    int locals = v & 0xFFFF, reserve = v >>> 16;
+                    long needed = (long) fp + locals + reserve;
+                    if (needed > Integer.MAX_VALUE - 8L) throw new IllegalStateException("VM stack overflow");
+                    stack = values(stack, (int) needed);
+                    sp = fp + locals; rk = step(rk, p, v, G, M1, M2); break;
                 case SEXT:
                     v = X(i4(code, pc), (int) (rk >>> 32)); pc += 4;
                     stack[sp - 1 - v] = (int) stack[sp - 1 - v]; rk = step(rk, p, v, G, M1, M2); break;
