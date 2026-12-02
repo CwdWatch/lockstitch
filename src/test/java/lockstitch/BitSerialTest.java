@@ -15,9 +15,14 @@ import lockstitch.fixtures.BitWide;
 import lockstitch.fixtures.VmMath;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.MethodInsnNode;
+import org.objectweb.asm.tree.MethodNode;
+import org.objectweb.asm.tree.VarInsnNode;
 
 class BitSerialTest {
     private static final int[] INTS = {0, 1, -1, 2, 7, 13, 255, -128, 40000,
@@ -120,6 +125,75 @@ class BitSerialTest {
         return n;
     }
 
+    private static byte[] generatedBudgetClass(String owner, int negations) {
+        var node = new ClassNode();
+        node.version = Opcodes.V17;
+        node.access = Opcodes.ACC_PUBLIC | Opcodes.ACC_FINAL;
+        node.name = owner;
+        node.superName = "java/lang/Object";
+
+        var collision = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC,
+                "$lockstitch$bits$0", "()I", null, null);
+        collision.instructions.add(new InsnNode(Opcodes.ICONST_0));
+        collision.instructions.add(new InsnNode(Opcodes.IRETURN));
+        node.methods.add(collision);
+
+        var heavy = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "heavy", "(I)I", null, null);
+        heavy.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        for (int i = 0; i < negations; i++) heavy.instructions.add(new InsnNode(Opcodes.INEG));
+        heavy.instructions.add(new InsnNode(Opcodes.IRETURN));
+        node.methods.add(heavy);
+
+        var later = new MethodNode(Opcodes.ACC_PUBLIC | Opcodes.ACC_STATIC, "later", "(II)I", null, null);
+        later.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        later.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        later.instructions.add(new InsnNode(Opcodes.IMUL));
+        later.instructions.add(new VarInsnNode(Opcodes.ILOAD, 0));
+        later.instructions.add(new VarInsnNode(Opcodes.ILOAD, 1));
+        later.instructions.add(new InsnNode(Opcodes.ISHL));
+        later.instructions.add(new InsnNode(Opcodes.IXOR));
+        later.instructions.add(new InsnNode(Opcodes.IRETURN));
+        node.methods.add(later);
+
+        var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        node.accept(writer);
+        return writer.toByteArray();
+    }
+
+    private static List<MethodNode> bitHelpers(byte[] bytes) {
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+        return node.methods.stream().filter(m -> m.name.startsWith("$lockstitch$bits$")
+                && (m.access & Opcodes.ACC_SYNTHETIC) != 0).toList();
+    }
+
+    private static MethodNode method(byte[] bytes, String name) {
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+        return node.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
+    }
+
+    private static List<MethodNode> calledBitHelpers(byte[] bytes, String callerName) {
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, ClassReader.EXPAND_FRAMES);
+        var caller = node.methods.stream().filter(m -> m.name.equals(callerName)).findFirst().orElseThrow();
+        var called = new HashSet<String>();
+        for (var in : caller.instructions) {
+            if (in instanceof MethodInsnNode call && call.name.startsWith("$lockstitch$bits$")) {
+                called.add(call.name + call.desc);
+            }
+        }
+        return node.methods.stream().filter(m -> called.contains(m.name + m.desc)).toList();
+    }
+
+    private static int loops(MethodNode method) {
+        int loops = 0;
+        for (var in : method.instructions) {
+            if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
+        }
+        return loops;
+    }
+
     @Test
     void transformedClassesMatchOriginalsAcrossSeeds() throws Exception {
         for (int seed = 0; seed < 12; seed++) {
@@ -139,18 +213,13 @@ class BitSerialTest {
 
     @Test
     void chainsShareOneLoop() throws Exception {
-        // chain(a,b,c,d): four leaves, three operations. Count loop back edges in that method only.
-        int minimum = Integer.MAX_VALUE;
+        // chain(a,b,c,d): four leaves, three operations in one closed helper loop.
         for (int seed = 0; seed < 16; seed++) {
-            var node = new ClassNode();
-            new ClassReader(BitSerial.transform(originals(), seed).get(name(BitMath.class))).accept(node, 0);
-            var m = node.methods.stream().filter(x -> x.name.equals("chain")).findFirst().orElseThrow();
-            int loops = 0;
-            for (var in : m.instructions) if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
-            if (loops > 0) minimum = Math.min(minimum, loops);
-            assertTrue(loops <= 3, "loops: " + loops);
+            byte[] output = BitSerial.transform(originals(), seed).get(name(BitMath.class));
+            var helpers = calledBitHelpers(output, "chain");
+            assertEquals(1, helpers.size());
+            assertEquals(1, loops(helpers.get(0)));
         }
-        assertEquals(1, minimum);
     }
 
     private static final Map<String, UnaryOperator<Map<String, byte[]>>> PASSES = Map.of(
@@ -180,12 +249,8 @@ class BitSerialTest {
     void multiplyBecomesNestedLoops() throws Exception {
         int deepest = 0;
         for (int seed = 0; seed < 8; seed++) {
-            var node = new ClassNode();
-            new ClassReader(BitSerial.transform(originals(), seed).get(name(BitWide.class))).accept(node, 0);
-            var m = node.methods.stream().filter(x -> x.name.equals("product")).findFirst().orElseThrow();
-            int loops = 0;
-            for (var in : m.instructions) if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
-            deepest = Math.max(deepest, loops);
+            byte[] output = BitSerial.transform(originals(), seed).get(name(BitWide.class));
+            for (var helper : calledBitHelpers(output, "product")) deepest = Math.max(deepest, loops(helper));
         }
         assertEquals(2, deepest);
     }
@@ -193,34 +258,76 @@ class BitSerialTest {
     @Test
     void everyEligibleOperationBecomesLoops() throws Exception {
         for (var fixture : List.of(BitVar.class, BitWide.class)) {
-            var node = new ClassNode();
-            new ClassReader(BitSerial.transform(originals(), 3).get(name(fixture))).accept(node, 0);
-            for (var m : node.methods) {
+            byte[] output = BitSerial.transform(originals(), 3).get(name(fixture));
+            var original = new ClassNode();
+            new ClassReader(bytes(fixture)).accept(original, 0);
+            for (var m : original.methods) {
                 if (m.name.equals("<init>")) continue;
-                int loops = 0;
-                for (var in : m.instructions) if (in.getOpcode() == Opcodes.GOTO || in.getOpcode() == Opcodes.IF_ICMPNE) loops++;
-                assertTrue(loops > 0, m.name + " has no loop");
+                var helpers = calledBitHelpers(output, m.name);
+                assertTrue(helpers.stream().mapToInt(BitSerialTest::loops).sum() > 0, m.name + " has no loop");
             }
         }
     }
 
     @Test
-    void budgetConvertsOnlyPartOfAMethod() throws Exception {
-        var full = BitSerial.transform(originals(), 4);
-        var part = BitSerial.transform(originals(), 4, 150, 100000);
-        var none = BitSerial.transform(originals(), 4, 0, 100000);
-        String key = name(BitVar.class);
-        assertTrue(part.get(key).length < full.get(key).length);
-        assertArrayEquals(originals().get(key), none.get(key));
-        assertSameBehavior(load(part));
+    void largeChainIsHelperizedAndDoesNotBlockLaterMethods() throws Exception {
+        String owner = "lockstitch/generated/BitsBudget";
+        byte[] original = generatedBudgetClass(owner, 1300);
+        var input = Map.of(owner, original);
+        var transformed = BitSerial.transform(input, 4);
+        byte[] output = transformed.get(owner);
+
+        var helpers = bitHelpers(output);
+        assertFalse(helpers.isEmpty());
+        assertTrue(helpers.stream().mapToInt(m -> m.instructions.size()).sum() > 9000,
+                "class must exceed the deleted instruction budget");
+        assertTrue(method(output, "later").instructions.iterator().hasNext());
+        assertTrue(java.util.stream.StreamSupport.stream(method(output, "later").instructions.spliterator(), false)
+                .anyMatch(MethodInsnNode.class::isInstance), "later method was not transformed");
+        assertTrue(helpers.stream().anyMatch(m -> m.instructions.size() > 3000),
+                "the formerly over-budget expression must have one helper");
+
+        Class<?> before = load(input).get(owner);
+        Class<?> after = load(transformed).get(owner);
+        for (int x : INTS) assertEquals(before.getMethod("heavy", int.class).invoke(null, x),
+                after.getMethod("heavy", int.class).invoke(null, x));
+        for (int a : INTS) for (int b : new int[]{0, 1, 7, 31, 32, -1}) {
+            assertEquals(before.getMethod("later", int.class, int.class).invoke(null, a, b),
+                    after.getMethod("later", int.class, int.class).invoke(null, a, b));
+        }
     }
 
     @Test
-    void wholePipelineStaysWithinVmLimits() throws Exception {
+    void helperNamesAndFlagsAreDeterministicAndCollisionSafe() {
+        String owner = "lockstitch/generated/BitsNames";
+        var input = Map.of(owner, generatedBudgetClass(owner, 20));
+        var first = bitHelpers(BitSerial.transform(input, 77).get(owner));
+        var second = bitHelpers(BitSerial.transform(input, 77).get(owner));
+        assertEquals(first.stream().map(m -> m.name + m.desc).toList(),
+                second.stream().map(m -> m.name + m.desc).toList());
+        assertTrue(first.stream().noneMatch(m -> m.name.equals("$lockstitch$bits$0")));
+        for (var helper : first) {
+            int required = Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC;
+            assertEquals(required, helper.access & required);
+            assertEquals(0, helper.access & (Opcodes.ACC_PUBLIC | Opcodes.ACC_PROTECTED));
+        }
+    }
+
+    @Test
+    void wholePipelineVmLowersGeneratedHelpers() throws Exception {
         for (int seed = 0; seed < 3; seed++) {
             var input = originals(List.of(BitMath.class, VmMath.class, BitWide.class));
-            var lowering = Lowering.transform(BitSerial.transform(input, seed));
-            assertEquals(Lowering.transform(input).lowered(), lowering.lowered());
+            var bit = BitSerial.transform(input, seed);
+            var helperKeys = new HashSet<String>();
+            for (var entry : bit.entrySet()) {
+                for (var helper : bitHelpers(entry.getValue())) {
+                    helperKeys.add(Lowering.key(entry.getKey(), helper));
+                }
+            }
+            var lowering = Lowering.transform(bit);
+            assertFalse(helperKeys.isEmpty());
+            assertTrue(lowering.lowered().containsAll(helperKeys));
+            assertSameBehavior(load(lowering.classes()));
         }
     }
 }
