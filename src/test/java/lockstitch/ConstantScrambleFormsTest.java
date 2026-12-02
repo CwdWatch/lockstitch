@@ -64,9 +64,35 @@ class ConstantScrambleFormsTest {
         return cw.toByteArray();
     }
 
+    private static byte[] manyConstantsFixture(int sites) {
+        var cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        cw.visit(V17, ACC_PUBLIC, "Many", null, "java/lang/Object", null);
+        var collision = cw.visitMethod(ACC_PRIVATE | ACC_STATIC, "$scramble$0", "()V", null, null);
+        collision.visitCode();
+        collision.visitInsn(RETURN);
+        collision.visitMaxs(0, 0);
+        collision.visitEnd();
+        var m = cw.visitMethod(ACC_PUBLIC | ACC_STATIC, "mix", "()I", null, null);
+        m.visitCode();
+        m.visitLdcInsn(0x13579BDF);
+        for (int i = 1; i < sites; i++) {
+            m.visitLdcInsn(0x13579BDF ^ i * 0x9E3779B9);
+            m.visitInsn(IADD);
+        }
+        m.visitInsn(IRETURN);
+        m.visitMaxs(0, 0);
+        m.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
     private static Class<?> define(byte[] b) {
+        return define("T", b);
+    }
+
+    private static Class<?> define(String name, byte[] b) {
         var l = new ClassLoader(ConstantScrambleFormsTest.class.getClassLoader()) {
-            Class<?> d() { return defineClass("T", b, 0, b.length); }
+            Class<?> d() { return defineClass(name, b, 0, b.length); }
         };
         return l.d();
     }
@@ -84,6 +110,39 @@ class ConstantScrambleFormsTest {
                 assertEquals(p.getMethod("branchy", int.class).invoke(null, x), c.getMethod("branchy", int.class).invoke(null, x));
             }
         }
+    }
+
+    @Test
+    void largeMethodsUseDeterministicCollisionSafeHelpersForEverySite() throws Exception {
+        int sites = 128;
+        byte[] plain = manyConstantsFixture(sites);
+        byte[] first = ConstantScramble.transform(Map.of("Many", plain), 73).get("Many");
+        byte[] same = ConstantScramble.transform(Map.of("Many", plain), 73).get("Many");
+        byte[] other = ConstantScramble.transform(Map.of("Many", plain), 74).get("Many");
+        assertArrayEquals(first, same);
+        assertFalse(java.util.Arrays.equals(first, other));
+        assertEquals(define("Many", plain).getMethod("mix").invoke(null),
+                define("Many", first).getMethod("mix").invoke(null));
+
+        var node = new org.objectweb.asm.tree.ClassNode();
+        new org.objectweb.asm.ClassReader(first).accept(node, org.objectweb.asm.ClassReader.EXPAND_FRAMES);
+        var helpers = node.methods.stream()
+                .filter(m -> (m.access & ACC_SYNTHETIC) != 0 && m.name.startsWith("$scramble$"))
+                .toList();
+        assertEquals(sites, helpers.size());
+        assertEquals(sites, helpers.stream().map(m -> m.name).distinct().count());
+        assertTrue(helpers.stream().noneMatch(m -> m.name.equals("$scramble$0")));
+        assertTrue(helpers.stream().allMatch(m ->
+                (m.access & (ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC))
+                        == (ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC)));
+        assertTrue(helpers.stream().mapToInt(m -> m.instructions.size()).sum() > 4000,
+                "fixture must exceed the removed 4000-instruction fallback");
+        var caller = node.methods.stream().filter(m -> m.name.equals("mix")).findFirst().orElseThrow();
+        long calls = java.util.stream.StreamSupport.stream(caller.instructions.spliterator(), false)
+                .filter(i -> i instanceof org.objectweb.asm.tree.MethodInsnNode call
+                        && call.owner.equals("Many") && call.name.startsWith("$scramble$"))
+                .count();
+        assertEquals(sites, calls);
     }
 
     @Test
