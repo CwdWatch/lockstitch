@@ -2,12 +2,20 @@ package lockstitch;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import static org.objectweb.asm.Opcodes.*;
+
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Random;
 import lockstitch.fixtures.FlowMix;
 import lockstitch.fixtures.VmMath;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.tree.AbstractInsnNode;
+import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.MethodNode;
 
 class MbaTest {
     private static long reference(Mba.Kind kind, long x, long y) {
@@ -89,4 +97,50 @@ class MbaTest {
             BehaviorSupport.assertSameBehavior(type, BehaviorSupport.define(Mba.transform(input, 99), type));
         }
     }
+
+    @Test
+    void arithmeticIsOutlinedIntoTerminalPrivateSyntheticHelpers() throws Exception {
+        String name = Type.getInternalName(VmMath.class);
+        byte[] transformed = Mba.transform(Map.of(name, BehaviorSupport.bytes(VmMath.class)), 77).get(name);
+        var owner = new ClassNode();
+        new ClassReader(transformed).accept(owner, ClassReader.EXPAND_FRAMES);
+        var helpers = owner.methods.stream().filter(m -> m.name.startsWith("$lockstitch$mba$")).toList();
+        assertFalse(helpers.isEmpty());
+        for (var helper : helpers) {
+            assertEquals(ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC,
+                    helper.access & (ACC_PUBLIC | ACC_PRIVATE | ACC_PROTECTED | ACC_STATIC | ACC_SYNTHETIC));
+            assertTrue(helper.desc.equals("(II)I") || helper.desc.equals("(JJ)J"), helper.desc);
+            for (var instruction : helper.instructions) {
+                assertFalse(instruction instanceof org.objectweb.asm.tree.MethodInsnNode,
+                        "new helpers are terminal during the pass");
+            }
+        }
+    }
+
+    @Test
+    void rewritesIndependentSitesPastTheFormerInstructionBudget() {
+        var owner = new ClassNode();
+        owner.name = "lockstitch/LargeMba";
+        var method = new MethodNode(ACC_PRIVATE | ACC_STATIC, "large", "(I)V", null, null);
+        owner.methods.add(method);
+        var sites = new ArrayList<AbstractInsnNode>();
+        for (int i = 0; i < 12001; i++) {
+            method.instructions.add(new InsnNode(ICONST_0));
+            method.instructions.add(new InsnNode(ICONST_0));
+            var site = new InsnNode(IADD);
+            method.instructions.add(site);
+            method.instructions.add(new InsnNode(POP));
+            sites.add(site);
+        }
+        method.instructions.add(new InsnNode(RETURN));
+        method.maxStack = 2;
+        method.maxLocals = 1;
+
+        Mba.rewriteArithmetic(owner, method, sites, 0, new Random(9), unused -> true,
+                new IntegralConstants.Outliner(owner));
+
+        assertEquals(12002, owner.methods.size());
+        assertTrue(sites.stream().noneMatch(method.instructions::contains));
+    }
+
 }

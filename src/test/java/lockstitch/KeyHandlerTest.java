@@ -100,10 +100,22 @@ class KeyHandlerTest {
     }
 
     @Test
-    void keyedBodiesStayMuchSmallerThanBefore() throws Exception {
+    void keyedBodiesStaySmallWhenComputationsAreOutlined() throws Exception {
         var in = BehaviorSupport.bytes(lockstitch.fixtures.FlowMix.class);
         var out = KeyThreading.transform(Map.of(Type.getInternalName(lockstitch.fixtures.FlowMix.class), in), 7,
                 java.util.Set.of(), true);
-        assertTrue(out.values().iterator().next().length < 6 * in.length);
+        var owner = new ClassNode();
+        new ClassReader(out.values().iterator().next()).accept(owner, ClassReader.EXPAND_FRAMES);
+        var bodies = owner.methods.stream().filter(m -> m.name.startsWith("$lockstitch$")
+                && (m.access & Opcodes.ACC_PRIVATE) == 0).toList();
+        var helpers = owner.methods.stream().filter(m -> m.name.startsWith("$lockstitch$")
+                && (m.access & (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC))
+                        == (Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC)).toList();
+        assertFalse(bodies.isEmpty());
+        assertFalse(helpers.isEmpty());
+        assertTrue(bodies.stream().mapToInt(m -> m.instructions.size()).max().orElseThrow() < 300,
+                "large pure expressions must not remain in keyed callers");
+        assertTrue(out.values().iterator().next().length < 7 * in.length,
+                "outlining must not make the class grow without bound");
     }
 }

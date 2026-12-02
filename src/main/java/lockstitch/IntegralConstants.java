@@ -2,7 +2,9 @@ package lockstitch;
 
 import static org.objectweb.asm.Opcodes.*;
 
+import java.util.HashSet;
 import java.util.Random;
+import java.util.Set;
 import java.util.function.Function;
 import org.objectweb.asm.tree.*;
 
@@ -17,10 +19,51 @@ final class IntegralConstants {
 
     private static final int MAX_DEPTH = 4;
 
+    /** Adds straight-line helpers to one owner and gives them deterministic, collision-free names. */
+    static final class Outliner {
+        private static final int METHOD_LIMIT = 65535;
+        private final ClassNode owner;
+        private final Set<String> names = new HashSet<>();
+        private int next;
+
+        Outliner(ClassNode owner) {
+            this.owner = owner;
+            for (var method : owner.methods) names.add(method.name);
+        }
+
+        MethodInsnNode decoder(long value, boolean wide, int expected, Random rng, Level level) {
+            Mba.Expr expression = IntegralConstants.decoder(value, expected, rng, level);
+            InsnList code = new InsnList();
+            expression.emit(code, wide, (out, index, w) -> {
+                out.add(new VarInsnNode(ILOAD, 0));
+                if (w) out.add(new InsnNode(I2L));
+            });
+            code.add(new InsnNode(wide ? LRETURN : IRETURN));
+            String descriptor = wide ? "(I)J" : "(I)I";
+            return add("decode", descriptor, code, (wide ? 2 : 1) * (expression.depth() + 1), 1);
+        }
+
+        MethodInsnNode add(String purpose, String descriptor, InsnList code, int maxStack, int maxLocals) {
+            if (owner.methods.size() >= METHOD_LIMIT) {
+                throw new IllegalArgumentException("Cannot add " + purpose + " helper to " + owner.name
+                        + ": method table already has " + owner.methods.size() + " entries (JVM limit "
+                        + METHOD_LIMIT + ")");
+            }
+            String name;
+            do name = "$lockstitch$" + purpose + '$' + next++; while (!names.add(name));
+            var helper = new MethodNode(ACC_PRIVATE | ACC_STATIC | ACC_SYNTHETIC, name, descriptor, null, null);
+            helper.instructions = code;
+            helper.maxStack = maxStack;
+            helper.maxLocals = maxLocals;
+            owner.methods.add(helper);
+            return new MethodInsnNode(INVOKESTATIC, owner.name, name, descriptor, (owner.access & ACC_INTERFACE) != 0);
+        }
+    }
+
     /** Single-key form, for a body whose key local holds {@code expectedKey} everywhere. */
-    static void encode(MethodNode method, int keySlot, int expectedKey) {
+    static void encode(ClassNode owner, MethodNode method, int keySlot, int expectedKey) {
         var source = new Source(keySlot, expectedKey);
-        encode(method, insn -> source, insn -> Level.MEDIUM, new Random(expectedKey));
+        encode(method, insn -> source, insn -> Level.MEDIUM, new Random(expectedKey), new Outliner(owner));
     }
 
     /** True for the instructions {@link #encode} replaces by a decoder. */
@@ -33,7 +76,7 @@ final class IntegralConstants {
 
     /** Run once on the original instructions. {@code source} tells which live local holds what at each one. */
     static void encode(MethodNode method, Function<AbstractInsnNode, Source> source,
-            Function<AbstractInsnNode, Level> level, Random rng) {
+            Function<AbstractInsnNode, Level> level, Random rng, Outliner outliner) {
         int extraStack = 0;
         for (AbstractInsnNode original : method.instructions.toArray()) {
             if (!isSite(original)) continue;
@@ -43,7 +86,7 @@ final class IntegralConstants {
             Level lv = level.apply(original);
             if (original instanceof IincInsnNode inc) {
                 code.add(new VarInsnNode(ILOAD, inc.var));
-                extraStack = Math.max(extraStack, 1 + decode(code, inc.incr, false, src, rng, lv));
+                extraStack = Math.max(extraStack, 1 + decode(code, inc.incr, false, src, rng, lv, outliner));
                 code.add(new InsnNode(IADD));
                 code.add(new VarInsnNode(ISTORE, inc.var));
             } else {
@@ -59,7 +102,7 @@ final class IntegralConstants {
                     value = (Long) ((LdcInsnNode) original).cst;
                     wide = true;
                 }
-                extraStack = Math.max(extraStack, decode(code, value, wide, src, rng, lv));
+                extraStack = Math.max(extraStack, decode(code, value, wide, src, rng, lv, outliner));
             }
             method.instructions.insertBefore(original, code);
             method.instructions.remove(original);
@@ -69,9 +112,16 @@ final class IntegralConstants {
 
     /**
      * Pushes {@code value} given that the source local holds its value. Any other value there yields a
-     * different result. Returns the stack slots used.
+     * different result. MEDIUM and FULL expressions live in a helper, while CHEAP edge code stays inline.
+     * Returns the caller stack slots used.
      */
-    static int decode(InsnList code, long value, boolean wide, Source src, Random rng, Level level) {
+    static int decode(InsnList code, long value, boolean wide, Source src, Random rng, Level level,
+            Outliner outliner) {
+        if (level != Level.CHEAP) {
+            code.add(new VarInsnNode(ILOAD, src.slot()));
+            code.add(outliner.decoder(value, wide, src.value(), rng, level));
+            return wide ? 2 : 1;
+        }
         Mba.Expr e = decoder(value, src.value(), rng, level);
         e.emit(code, wide, (out, index, w) -> {
             out.add(new VarInsnNode(ILOAD, src.slot()));

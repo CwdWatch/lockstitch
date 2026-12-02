@@ -12,11 +12,12 @@ class IntegralConstantsTest {
     private static final int KEY = -3;
 
     private static Class<?> compile(MethodNode method) throws IllegalAccessException {
-        IntegralConstants.encode(method, 0, KEY);
+        var owner = new ClassNode();
+        owner.visit(V17, ACC_PUBLIC, "lockstitch/LiteralExample", null, "java/lang/Object", null);
+        owner.methods.add(method);
+        IntegralConstants.encode(owner, method, 0, KEY);
         ClassWriter writer = new ClassWriter(0);
-        writer.visit(V17, ACC_PUBLIC, "lockstitch/LiteralExample", null, "java/lang/Object", null);
-        method.accept(writer);
-        writer.visitEnd();
+        owner.accept(writer);
         return MethodHandles.lookup().defineHiddenClass(writer.toByteArray(), true).lookupClass();
     }
 
@@ -48,4 +49,34 @@ class IntegralConstantsTest {
         for (var instruction : method.instructions) assertFalse(instruction instanceof IincInsnNode);
         assertEquals(Integer.MAX_VALUE, value.invoke(null, KEY, Integer.MIN_VALUE));
     }
+
+    @Test
+    void mediumDecodersArePrivateStaticSyntheticHelpers() throws Exception {
+        MethodNode method = new MethodNode(ACC_PUBLIC | ACC_STATIC, "value", "(I)I", null, null);
+        method.visitLdcInsn(0x12345678);
+        method.visitInsn(IRETURN);
+        method.visitMaxs(1, 1);
+        Class<?> type = compile(method);
+        var helper = java.util.Arrays.stream(type.getDeclaredMethods())
+                .filter(m -> m.getName().startsWith("$lockstitch$decode$")).findFirst().orElseThrow();
+        assertTrue(helper.isSynthetic());
+        assertTrue(java.lang.reflect.Modifier.isPrivate(helper.getModifiers()));
+        assertTrue(java.lang.reflect.Modifier.isStatic(helper.getModifiers()));
+        assertEquals(int.class, helper.getReturnType());
+        assertArrayEquals(new Class<?>[]{int.class}, helper.getParameterTypes());
+    }
+
+    @Test
+    void methodTableLimitHasAFocusedDiagnostic() {
+        var owner = new ClassNode();
+        owner.name = "lockstitch/FullMethodTable";
+        var placeholder = new MethodNode();
+        owner.methods.addAll(java.util.Collections.nCopies(65535, placeholder));
+        var outliner = new IntegralConstants.Outliner(owner);
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> outliner.decoder(1, false, 2, new java.util.Random(3), IntegralConstants.Level.MEDIUM));
+        assertTrue(error.getMessage().contains("method table already has 65535 entries"));
+        assertTrue(error.getMessage().contains("JVM limit 65535"));
+    }
+
 }

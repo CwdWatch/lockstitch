@@ -26,11 +26,10 @@ import org.objectweb.asm.tree.*;
  * random bit field (and the other blocks do not), so the handler masks the live key and derives its own
  * key from the field value: a jump into the handler from any other block yields a wrong key.
  *
- * A body that cannot be split safely (JSR/RET, a jump target without a stack map frame, or a very
- * large body) is planned as one block, which is the plain single-key scheme.
+ * A body that cannot be split safely (JSR/RET or a jump target without a stack map frame) is planned
+ * as one block, which is the plain single-key scheme.
  */
 final class KeyFlow {
-    private static final int SIZE_LIMIT = 40000;
     private static final int MAX_FIELDS = 10;
     private static final int SHARED_MIN_SITES = 3;
 
@@ -54,13 +53,12 @@ final class KeyFlow {
     private final Random rng;
     private final Set<? extends AbstractInsnNode> calls;
     private final boolean stub;
+    private final IntegralConstants.Outliner outliner;
     private final Map<AbstractInsnNode, Block> blockOf = new IdentityHashMap<>();
     private final List<Block> blocks = new ArrayList<>();
     private final List<Edge> edges = new ArrayList<>();
     private final Map<LabelNode, Field> handlers = new LinkedHashMap<>();
     final boolean flat;
-    /** The body is too large for anything but the cheapest decoders. */
-    final boolean light;
     /** The local that holds the live key, and the one that holds a derived value in blocks that share one. */
     final int keySlot, derivedSlot;
 
@@ -68,39 +66,33 @@ final class KeyFlow {
      * {@code calls} are the instructions that get a decoded key argument. In a {@code stub} the literals
      * are decoded at the highest level and not shared.
      */
-    KeyFlow(MethodNode method, int bodyKey, Random rng, Set<? extends AbstractInsnNode> calls, boolean stub) {
+    KeyFlow(MethodNode method, int bodyKey, Random rng, Set<? extends AbstractInsnNode> calls, boolean stub,
+            IntegralConstants.Outliner outliner) {
         this.method = method;
         this.bodyKey = bodyKey;
         this.rng = rng;
         this.calls = calls;
         this.stub = stub;
-        int sites = 0, real = 0;
+        this.outliner = outliner;
         boolean unsplittable = false;
         Set<LabelNode> handlerLabels = new HashSet<>();
         for (var t : method.tryCatchBlocks) handlerLabels.add(t.handler);
         for (var insn : method.instructions) {
             if (insn instanceof LabelNode l && handlerLabels.contains(l)) unsplittable |= entersByFlow(l);
             if (insn.getOpcode() < 0) continue;
-            real++;
             if (insn instanceof JumpInsnNode j) {
-                sites++;
                 unsplittable |= j.getOpcode() == JSR || frameAfter(j.label) == null || handlerLabels.contains(j.label);
             } else if (insn instanceof TableSwitchInsnNode t) {
-                sites += t.labels.size() + 1;
                 for (var l : t.labels) unsplittable |= frameAfter(l) == null || handlerLabels.contains(l);
                 unsplittable |= frameAfter(t.dflt) == null || handlerLabels.contains(t.dflt);
             } else if (insn instanceof LookupSwitchInsnNode t) {
-                sites += t.labels.size() + 1;
                 for (var l : t.labels) unsplittable |= frameAfter(l) == null || handlerLabels.contains(l);
                 unsplittable |= frameAfter(t.dflt) == null || handlerLabels.contains(t.dflt);
             } else if (insn.getOpcode() == RET) {
                 unsplittable = true;
-            } else if (insn instanceof MethodInsnNode || IntegralConstants.isSite(insn)) {
-                sites++;
             }
         }
-        this.light = 3 * real + 90 * sites > SIZE_LIMIT;
-        this.flat = unsplittable || light;
+        this.flat = unsplittable;
         this.keySlot = method.maxLocals;
         this.derivedSlot = keySlot + 1;
         if (!flat) split();
@@ -123,7 +115,6 @@ final class KeyFlow {
     }
 
     Level level(AbstractInsnNode insn) {
-        if (light) return Level.CHEAP;
         if (stub && insn instanceof LdcInsnNode) return Level.FULL;
         Block b = blockOf.get(insn);
         return b != null && (b.hot || b.derived != null) ? Level.CHEAP : Level.MEDIUM;
@@ -295,7 +286,7 @@ final class KeyFlow {
                 code.add(new InsnNode(IADD));
             }
             default -> IntegralConstants.decode(code, to, false, new Source(slot, from), rng,
-                    light ? Level.CHEAP : Level.MEDIUM);
+                    Level.MEDIUM, outliner);
         }
         code.add(new VarInsnNode(ISTORE, slot));
         return code;
@@ -328,7 +319,7 @@ final class KeyFlow {
             if (b.derived == null) continue;
             InsnList code = new InsnList();
             int depth = IntegralConstants.decode(code, b.derived.value(), false, new Source(keySlot, b.key), rng,
-                    b.hot ? Level.CHEAP : Level.FULL);
+                    b.hot ? Level.CHEAP : Level.FULL, outliner);
             code.add(new VarInsnNode(ISTORE, derivedSlot));
             method.instructions.insertBefore(firstReal(b.first), code);
             method.maxLocals = derivedSlot + 1;
