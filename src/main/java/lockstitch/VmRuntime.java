@@ -48,6 +48,11 @@ final class VmRuntime {
     }
 
     static Params params(Random r) {
+        String template = TEMPLATE.name();
+        return params(r, template.substring(0, template.lastIndexOf('/')), new HashSet<>());
+    }
+
+    static Params params(Random r, String packageName, Set<String> usedNames) {
         var bytes = new ArrayList<Integer>();
         for (int i = 0; i < 256; i++) bytes.add(i);
         java.util.Collections.shuffle(bytes, r);
@@ -63,7 +68,17 @@ final class VmRuntime {
         int[][] copies = new int[lists.size()][];
         for (int k = 0; k < copies.length; k++) copies[k] = lists.get(k).stream().mapToInt(Integer::intValue).toArray();
         return new Params(perm, copies, spare, r.nextLong() | 1, r.nextLong() | 1, r.nextLong() | 1,
-                "lockstitch/" + word(r, 6), word(r, 3));
+                uniqueName(r, packageName, "", 6, usedNames), word(r, 3));
+    }
+
+    /** Allocates a deterministic internal class name and reserves it in usedNames. */
+    static String uniqueName(Random r, String packageName, String prefix, int letters, Set<String> usedNames) {
+        String name;
+        do {
+            String simple = prefix + word(r, letters);
+            name = packageName.isEmpty() ? simple : packageName + "/" + simple;
+        } while (!usedNames.add(name));
+        return name;
     }
 
     private static String word(Random r, int n) {

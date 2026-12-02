@@ -61,10 +61,10 @@ final class VmCode {
             };
             vm = loader.loadClass(p.name().replace('/', '.'));
         }
-        Method m = vm.getDeclaredMethod(p.exec(), String.class, int.class, long[].class, long.class);
+        Method m = vm.getDeclaredMethod(p.exec(), byte[].class, int.class, long[].class, long.class);
         m.setAccessible(true);
         try {
-            return (Long) m.invoke(null, text(encrypted), VmRuntime.entry(0, seed), args, seed);
+            return (Long) m.invoke(null, encrypted, VmRuntime.entry(0, seed), args, seed);
         } catch (java.lang.reflect.InvocationTargetException e) {
             if (e.getCause() instanceof RuntimeException re) throw re;
             if (e.getCause() instanceof Error er) throw er;

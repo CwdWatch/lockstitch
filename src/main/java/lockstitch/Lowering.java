@@ -29,17 +29,11 @@ import org.objectweb.asm.tree.*;
 final class Lowering {
     private Lowering() {}
 
-    private static final String VM = "lockstitch/StackVm";
-
     /** {@code lowered} holds {@link #key} ids of every rewritten method; runtime is null if none were. */
     record Result(Map<String, byte[]> classes, Set<String> lowered, Runtime runtime) {}
 
-    /** The interpreter class the stubs call. */
+    /** The interpreter class the program companions call. */
     record Runtime(String name, byte[] bytes) {}
-
-    private static final String EXEC_DESC = "(Ljava/lang/String;I[JJ)J";
-    /** Stream chunk size; a string constant holds at most 65535 modified UTF-8 bytes. */
-    private static final int CHUNK_UTF = 60000;
 
     static String key(String owner, MethodNode m) {
         return owner + '.' + m.name + m.desc;
@@ -61,7 +55,6 @@ final class Lowering {
     private static Result transform(Map<String, byte[]> classes, Random build, long seed, Selection selection) {
         var nodes = new LinkedHashMap<String, ClassNode>();
         var picked = new HashMap<String, List<MethodNode>>();
-        var targets = new ArrayList<VmRuntime.Target>();
         classes.forEach((name, bytes) -> {
             var owner = new ClassNode();
             new ClassReader(bytes).accept(owner, ClassReader.EXPAND_FRAMES);
@@ -69,17 +62,25 @@ final class Lowering {
             if (selected.isEmpty()) return;
             nodes.put(name, owner);
             picked.put(name, selected);
-            if ((owner.access & ACC_PUBLIC) != 0) {
-                for (var m : selected) {
-                    if ((m.access & ACC_PUBLIC) != 0 && CALLABLE.contains(m.desc)) {
-                        targets.add(new VmRuntime.Target(owner.name, m.name, m.desc));
-                    }
-                }
-            }
         });
         if (nodes.isEmpty()) return new Result(classes, Set.of(), null);
 
-        var params = build == null ? VmRuntime.TEMPLATE : VmRuntime.params(build);
+        var owners = nodes.entrySet().stream().sorted(Map.Entry.comparingByKey()).toList();
+        var targets = new ArrayList<VmRuntime.Target>();
+        for (var item : owners) {
+            var owner = item.getValue();
+            if ((owner.access & ACC_PUBLIC) == 0) continue;
+            for (var m : picked.get(item.getKey())) {
+                if ((m.access & ACC_PUBLIC) != 0 && CALLABLE.contains(m.desc)) {
+                    targets.add(new VmRuntime.Target(owner.name, m.name, m.desc));
+                }
+            }
+        }
+
+        var usedNames = new HashSet<String>(classes.keySet());
+        for (var owner : nodes.values()) usedNames.add(owner.name);
+        String runtimePackage = packageName(owners.get(0).getValue().name);
+        var params = build == null ? VmRuntime.TEMPLATE : VmRuntime.params(build, runtimePackage, usedNames);
         Runtime runtime;
         if (build == null) {
             try (var in = StackVm.class.getResourceAsStream("StackVm.class")) {
@@ -93,25 +94,75 @@ final class Lowering {
 
         var output = new LinkedHashMap<String, byte[]>(classes);
         var lowered = new HashSet<String>();
-        nodes.forEach((name, owner) -> {
-            var selected = picked.get(name);
-            var rnd = new Random(seed * 31 + name.hashCode());
-            var stream = new Stream(owner.name, selected, build == null ? null : rnd);
-            byte[] plain = stream.bytes();
-            long streamSeed = rnd.nextLong();
-            var entries = new HashSet<Integer>();
-            for (var m : selected) entries.add(stream.entry(m));
-            byte[] code = VmRuntime.encrypt(plain, entries, params, streamSeed, rnd);
-            for (var m : selected) {
-                stub(m, chunks(code), VmRuntime.entry(stream.entry(m), streamSeed), streamSeed, runtime.name(),
-                        params.exec(), rnd);
-                lowered.add(key(owner.name, m));
+        var nameRandom = new Random(seed ^ 0x6A09E667F3BCC909L);
+        for (var item : owners) {
+            String name = item.getKey();
+            ClassNode owner = item.getValue();
+            int componentIndex = 0;
+            for (var component : components(picked.get(name))) {
+                long programId = seed * 31 + owner.name.hashCode() * 0x9E3779B97F4A7C15L + componentIndex++;
+                var rnd = new Random(programId);
+                var stream = new Stream(owner.name, component, build == null ? null : rnd);
+                byte[] plain = stream.bytes();
+                long streamSeed = rnd.nextLong();
+                var entries = new HashSet<Integer>();
+                for (var m : component) entries.add(stream.entry(m));
+                byte[] code = VmRuntime.encrypt(plain, entries, params, streamSeed, rnd);
+                String ownerPackage = packageName(owner.name);
+                String companion = VmRuntime.uniqueName(nameRandom, ownerPackage, "$Lockstitch", 6, usedNames);
+                var dataNames = new ArrayList<String>();
+                for (int i = 0; i < VmProgram.dataClassCount(code.length); i++) {
+                    dataNames.add(VmRuntime.uniqueName(nameRandom, ownerPackage, "$LockstitchData", 6, usedNames));
+                }
+                output.putAll(VmProgram.generate(companion, dataNames, code, runtime.name(), params.exec()));
+                for (var m : component) {
+                    stub(m, VmRuntime.entry(stream.entry(m), streamSeed), streamSeed, companion, rnd);
+                    lowered.add(key(owner.name, m));
+                }
             }
             var writer = new ClassWriter(ClassWriter.COMPUTE_MAXS);
             owner.accept(writer);
             output.put(name, writer.toByteArray());
-        });
+        }
         return new Result(output, lowered, runtime);
+    }
+
+    private static String packageName(String internalName) {
+        int slash = internalName.lastIndexOf('/');
+        return slash < 0 ? "" : internalName.substring(0, slash);
+    }
+
+    /** Weak components of the selected in-owner static call graph, in declaration order. */
+    static List<List<MethodNode>> components(List<MethodNode> methods) {
+        var adjacent = new LinkedHashMap<MethodNode, List<MethodNode>>();
+        for (var method : methods) adjacent.put(method, new ArrayList<>());
+        for (var method : methods) {
+            for (var insn : method.instructions) {
+                if (!(insn instanceof MethodInsnNode call)) continue;
+                MethodNode target = find(methods, call);
+                if (target != null && target != method) {
+                    adjacent.get(method).add(target);
+                    adjacent.get(target).add(method);
+                }
+            }
+        }
+        var seen = new HashSet<MethodNode>();
+        var result = new ArrayList<List<MethodNode>>();
+        for (var first : methods) {
+            if (!seen.add(first)) continue;
+            var members = new LinkedHashSet<MethodNode>();
+            var work = new ArrayList<MethodNode>();
+            work.add(first);
+            while (!work.isEmpty()) {
+                var method = work.remove(work.size() - 1);
+                members.add(method);
+                for (var next : adjacent.get(method)) if (seen.add(next)) work.add(next);
+            }
+            var ordered = new ArrayList<MethodNode>();
+            for (var method : methods) if (members.contains(method)) ordered.add(method);
+            result.add(ordered);
+        }
+        return result;
     }
 
     private static final Set<String> CALLABLE = Set.of("(I)I", "(II)I", "(J)J", "(JJ)J");
@@ -119,24 +170,6 @@ final class Lowering {
     /** Lowers one method whose calls, if any, are to itself. Returns the plain stream; its entry is offset 0. */
     static byte[] lower(MethodNode method) {
         return new Stream(null, List.of(method), null).bytes();
-    }
-
-    private static List<String> chunks(byte[] code) {
-        var out = new ArrayList<String>();
-        var sb = new StringBuilder();
-        int utf = 0;
-        for (byte b : code) {
-            int w = b > 0 ? 1 : 2;
-            if (utf + w > CHUNK_UTF) {
-                out.add(sb.toString());
-                sb.setLength(0);
-                utf = 0;
-            }
-            sb.append((char) (b & 0xFF));
-            utf += w;
-        }
-        out.add(sb.toString());
-        return out;
     }
 
     /** Per-method part of eligibility; {@link #select} adds the call-graph condition. */
@@ -211,16 +244,9 @@ final class Lowering {
         return null;
     }
 
-    private static void stub(MethodNode m, List<String> chunks, int entry, long seed, String runtime, String exec,
-            Random rnd) {
+    private static void stub(MethodNode m, int entry, long seed, String companion, Random rnd) {
         Type[] args = Type.getArgumentTypes(m.desc);
         var body = new InsnList();
-        body.add(new LdcInsnNode(chunks.get(0)));
-        for (int i = 1; i < chunks.size(); i++) {
-            body.add(new LdcInsnNode(chunks.get(i)));
-            body.add(new MethodInsnNode(INVOKEVIRTUAL, "java/lang/String", "concat",
-                    "(Ljava/lang/String;)Ljava/lang/String;", false));
-        }
         body.add(new LdcInsnNode(entry));
         body.add(new LdcInsnNode(args.length));
         body.add(new IntInsnNode(NEWARRAY, T_LONG));
@@ -239,7 +265,7 @@ final class Lowering {
         body.add(new LdcInsnNode(mul));
         body.add(new InsnNode(LMUL));
         body.add(new InsnNode(LXOR));
-        body.add(new MethodInsnNode(INVOKESTATIC, runtime, exec, EXEC_DESC, false));
+        body.add(new MethodInsnNode(INVOKESTATIC, companion, "invoke", VmProgram.INVOKE_DESC, false));
         Type result = Type.getReturnType(m.desc);
         switch (result.getSort()) {
             case Type.VOID -> { body.add(new InsnNode(POP2)); body.add(new InsnNode(RETURN)); }
@@ -330,7 +356,10 @@ final class Lowering {
             int n = args.length, slots = argSlots;
             java.util.function.IntUnaryOperator offset = s -> s < slots ? -(n - argIndex[s]) : s - slots;
             current = m;
-            if (m.maxLocals > argSlots) emit(StackVm.ENTER, m.maxLocals - argSlots);
+            int localCount = m.maxLocals - argSlots;
+            int operandReserve = Math.min(0xFFFF, m.maxStack + (rnd == null ? 0 : 4));
+            int frameSpec = (operandReserve << 16) | localCount;
+            if (frameSpec != 0) emit(StackVm.ENTER, frameSpec);
 
             var jumpTargets = new HashSet<LabelNode>();
             for (var insn : m.instructions) if (insn instanceof JumpInsnNode j) jumpTargets.add(j.label);

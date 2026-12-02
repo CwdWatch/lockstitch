@@ -21,6 +21,11 @@ class StackVmTest {
     private static final byte[] FACT = VmCode.assemble(
             "fact:", LOAD, -1, PUSH, 2, LT, JZ, "rec", PUSH, 1, RET, 1,
             "rec:", LOAD, -1, LOAD, -1, PUSH, 1, SUB, CALL, "fact", MUL, RET, 1);
+    private static final byte[] DEEP = VmCode.assemble(
+            "count:", ENTER, 2 << 16, LOAD, -1, PUSH, 0, EQ, JZ, "again", PUSH, 7, RET, 1,
+            "again:", LOAD, -1, PUSH, 1, SUB, CALL, "count", RET, 1);
+    private static final byte[] LARGE_FRAME = VmCode.assemble(
+            ENTER, (2 << 16) | 9_000, LOAD, -1, STORE, 8_999, LOAD, 8_999, RET, 1);
 
     private static long run(byte[] plain, int seed, boolean generated, long... args) throws Exception {
         var params = generated ? VmRuntime.params(new Random(seed)) : VmRuntime.TEMPLATE;
@@ -41,6 +46,15 @@ class StackVmTest {
                 assertEquals(3_628_800, run(FACT, seed, generated, 10));
                 assertEquals(1, run(FACT, seed, generated, 0));
             }
+        }
+    }
+
+
+    @Test
+    void growsValueAndCallFrameStorage() throws Exception {
+        for (boolean generated : new boolean[]{false, true}) {
+            assertEquals(7, run(DEEP, 19, generated, 3_000));
+            assertEquals(0x12345678L, run(LARGE_FRAME, 19, generated, 0x12345678L));
         }
     }
 

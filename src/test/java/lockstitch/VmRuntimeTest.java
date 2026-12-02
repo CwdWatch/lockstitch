@@ -25,6 +25,12 @@ class VmRuntimeTest {
         return Map.of(Type.getInternalName(type), BehaviorSupport.bytes(type));
     }
 
+    private static boolean isProgramHolder(byte[] bytes) {
+        var node = new ClassNode();
+        new ClassReader(bytes).accept(node, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        return node.fields.stream().anyMatch(field -> field.name.equals("CODE"));
+    }
+
     private static final long[] LONGS = {0, 1, -1, 5, Long.MAX_VALUE, Long.MIN_VALUE, 0x123456789ABCDEFL,
             -0x7654321FEDCBAL, Integer.MIN_VALUE, 1L << 32};
 
@@ -94,20 +100,90 @@ class VmRuntimeTest {
     }
 
     @Test
-    void streamsAreSplitAcrossStringsBeyondTheClassConstantLimit() throws Exception {
-        // BitWide after bit loops lowers to far more than 64 KB of stream.
+    void largeProgramsExecuteAcrossBoundedFillersAndComponents() throws Exception {
         var serial = BitSerial.transform(input(BitWide.class), 4);
         var result = Lowering.transform(serial, 4);
-        var node = new ClassNode();
-        new ClassReader(result.classes().get(Type.getInternalName(BitWide.class))).accept(node, 0);
-        int chars = 0;
-        for (var m : node.methods) {
-            for (var insn : m.instructions) {
-                if (insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc && ldc.cst instanceof String s) chars += s.length();
+        var support = result.classes().keySet().stream().filter(name -> !serial.containsKey(name)).toList();
+        var companions = support.stream().filter(name -> isProgramHolder(result.classes().get(name))).toList();
+        assertTrue(companions.size() > 1, "independent methods use separate programs");
+        int fillers = 0;
+        long supportBytes = 0;
+        for (String name : support) {
+            byte[] bytes = result.classes().get(name);
+            supportBytes += bytes.length;
+            var node = new ClassNode();
+            new ClassReader(bytes).accept(node, 0);
+            fillers += node.methods.stream().filter(m -> m.desc.equals("([BI)V")).count();
+        }
+        assertTrue(fillers > companions.size(), "large programs use multiple bounded fillers");
+
+        var owner = new ClassNode();
+        new ClassReader(result.classes().get(Type.getInternalName(BitWide.class))).accept(owner, 0);
+        for (var method : owner.methods) for (var insn : method.instructions) {
+            assertFalse(insn instanceof org.objectweb.asm.tree.LdcInsnNode ldc && ldc.cst instanceof String);
+            if (insn instanceof MethodInsnNode call) {
+                assertFalse(call.owner.equals("java/lang/String") && call.name.equals("concat"));
+                assertFalse(call.name.equals("getBytes"));
             }
         }
-        System.out.println("stream chars BitWide: " + chars);
-        assertTrue(chars > 65535);
+        var executable = new HashMap<>(result.classes());
+        executable.put(result.runtime().name(), result.runtime().bytes());
+        Class<?> copy = BehaviorSupport.define(executable, BitWide.class);
+        for (Method method : BitWide.class.getDeclaredMethods()) {
+            Object[] args = java.util.Arrays.stream(method.getParameterTypes())
+                    .map(type -> type == long.class ? (Object) 0x123456789ABCDEFL : (Object) 17).toArray();
+            assertEquals(method.invoke(null, args), copy.getDeclaredMethod(method.getName(), method.getParameterTypes())
+                    .invoke(null, args), method.getName());
+        }
+        System.out.println("BitWide VM companions=" + companions.size() + ", fillers=" + fillers
+                + ", support class bytes=" + supportBytes);
+    }
+
+    @Test
+    void programCodeIsCachedAndUnrelatedMethodsAreSeparate() throws Exception {
+        var result = Lowering.transform(input(VmMath.class), 23);
+        var companions = result.classes().entrySet().stream()
+                .filter(entry -> !entry.getKey().equals(Type.getInternalName(VmMath.class)))
+                .filter(entry -> isProgramHolder(entry.getValue())).map(Map.Entry::getKey).toList();
+        assertEquals(5, companions.size()); // mix+both, and four unrelated components
+        var classes = new HashMap<>(result.classes());
+        classes.put(result.runtime().name(), result.runtime().bytes());
+        Class<?> copy = BehaviorSupport.define(classes, VmMath.class);
+        Class<?> holder = copy.getClassLoader().loadClass(companions.get(0).replace('/', '.'));
+        var code = holder.getDeclaredField("CODE");
+        code.setAccessible(true);
+        Object before = code.get(null);
+        assertEquals(VmMath.mix(7, 9), copy.getDeclaredMethod("mix", int.class, int.class).invoke(null, 7, 9));
+        assertEquals(VmMath.mix(11, -3), copy.getDeclaredMethod("mix", int.class, int.class).invoke(null, 11, -3));
+        assertSame(before, code.get(null));
+    }
+
+    @Test
+    void weakComponentsKeepMutualRecursionTogether() {
+        var even = new org.objectweb.asm.tree.MethodNode(Opcodes.ACC_STATIC, "even", "(I)I", null, null);
+        var odd = new org.objectweb.asm.tree.MethodNode(Opcodes.ACC_STATIC, "odd", "(I)I", null, null);
+        var lone = new org.objectweb.asm.tree.MethodNode(Opcodes.ACC_STATIC, "lone", "()I", null, null);
+        even.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "p/R", "odd", "(I)I", false));
+        odd.instructions.add(new MethodInsnNode(Opcodes.INVOKESTATIC, "p/R", "even", "(I)I", false));
+        var parts = Lowering.components(List.of(even, odd, lone));
+        assertEquals(2, parts.size());
+        assertEquals(List.of(even, odd), parts.get(0));
+        assertEquals(List.of(lone), parts.get(1));
+    }
+
+    @Test
+    void runtimeNamesAreDeterministicAndSkipCollisions() throws Exception {
+        long seed = 91;
+        var transformed = Lowering.transform(input(VmMath.class), seed);
+        assertTrue(transformed.runtime().name().startsWith("lockstitch/fixtures/"));
+        assertFalse(transformed.classes().containsKey(transformed.runtime().name()));
+        String first = VmRuntime.params(new Random(seed), "p", new java.util.HashSet<>()).name();
+        var occupied = new java.util.HashSet<String>();
+        occupied.add(first);
+        String next = VmRuntime.params(new Random(seed), "p", occupied).name();
+        assertNotEquals(first, next);
+        assertTrue(next.startsWith("p/"));
+        assertEquals(next, VmRuntime.params(new Random(seed), "p", new java.util.HashSet<>(java.util.Set.of(first))).name());
     }
 
     /** Decoy handlers reference real methods that no real path calls from the interpreter. */

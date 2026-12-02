@@ -32,18 +32,6 @@ class LoweringBehaviorTest {
         }
     }
 
-    private static Class<?> define(byte[] bytes) throws Exception {
-        var loader = new ClassLoader(LoweringBehaviorTest.class.getClassLoader()) {
-            @Override
-            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-                if (!name.equals(VmMath.class.getName())) return super.loadClass(name, resolve);
-                Class<?> c = findLoadedClass(name);
-                return c != null ? c : defineClass(name, bytes, 0, bytes.length);
-            }
-        };
-        return Class.forName(VmMath.class.getName(), true, loader); // verified: -Xverify:all
-    }
-
     private static void assertSameBehavior(Class<?> lowered) throws Exception {
         for (Method m : VmMath.class.getDeclaredMethods()) {
             Method copy = lowered.getDeclaredMethod(m.getName(), m.getParameterTypes());
@@ -72,7 +60,7 @@ class LoweringBehaviorTest {
     void loweredClassMatchesOriginal() throws Exception {
         var result = Lowering.transform(Map.of(NAME, original()));
         assertEquals(6, result.lowered().size());
-        assertSameBehavior(define(result.classes().get(NAME)));
+        assertSameBehavior(BehaviorSupport.define(result.classes(), VmMath.class));
     }
 
     @Test
