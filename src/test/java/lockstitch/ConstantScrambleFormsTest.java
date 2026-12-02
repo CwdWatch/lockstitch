@@ -169,10 +169,7 @@ class ConstantScrambleFormsTest {
     void scrambleBeforeKeyThreadingKeepsBehaviorAndBindsToTheKey() throws Exception {
         for (Class<?> type : new Class<?>[]{lockstitch.fixtures.VmMath.class, lockstitch.fixtures.FlowMix.class}) {
             for (int seed : new int[]{1, 2, 3}) {
-                var lowered = Lowering.transform(input(type));
-                var serial = BitSerial.transform(lowered.classes(), seed);
-                var scrambled = ConstantScramble.transform(serial, seed);
-                var out = KeyThreading.transform(scrambled, seed, lowered.lowered(), true);
+                var out = Lockstitch.protect(input(type), seed, new java.util.HashSet<>());
                 BehaviorSupport.assertSameBehavior(type, BehaviorSupport.define(out, type));
             }
         }

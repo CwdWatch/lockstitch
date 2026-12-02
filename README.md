@@ -59,7 +59,9 @@ public static int mix(int a, int b) {
 
 Each integer `+ - * & | ^`, negation and shift becomes a loop that computes the result one
 bit at a time, with the carry in a local. A chain of operations in a row merges into one
-loop. The seed picks the loop shape, the counter encoding and the bit order.
+loop. Each closed chain lives in a deterministic private synthetic helper, so large source
+methods do not collect all of the generated loop code. The seed picks the loop shape, the
+counter encoding and the bit order.
 
 ```java
 for (n13 = -31425; n13 != -31457; n13 += -1) {   // a * 31: one step per multiplier bit
@@ -85,6 +87,11 @@ Pure integer methods are compiled to bytecode for a stack VM. The method keeps i
 signature and becomes one call into the interpreter.
 
 - Every build generates its own interpreter, with shuffled opcode numbers and random names.
+- Unrelated call-graph components get separate package-adjacent companion classes. Each
+  companion builds its encrypted `byte[]` once and reuses it; application stubs no longer
+  concatenate or decode the whole program on every call.
+- VM value and call-frame arrays grow geometrically, so valid large frames and finite deep
+  recursion are not capped at the old 8,192 values / 1,024 calls.
 - The program is encrypted with a rolling key. Every opcode and operand is decrypted with
   the current key through an MBA expression. After each instruction, the key is updated
   from the opcode and the operand, so it depends on the path taken. Jumps and calls re-key
@@ -117,7 +124,9 @@ case 88: {
 A custom bit-level IR (`lockstitch.ir`) represents values as single bits. Every bit of
 every integer constant becomes the XOR of bits from several pool variables, each rotated
 by an amount that is itself computed from other pool variables. No single variable holds a
-constant, and no mask or shift amount in the output reveals the bit layout.
+constant, and no mask or shift amount in the output reveals the bit layout. The large
+reassembly graphs live in private synthetic helpers, while callers retain shared pool and
+cache state; later key threading still protects those helpers.
 
 ```java
 int n = 552852466;
@@ -140,7 +149,9 @@ derive their key from the region they protect.
 Every constant, every call's outgoing key and the VM entry data are decoded from the live
 key through randomly generated MBA identities. Arithmetic is rewritten into MBA too. The
 key works as a control-flow guard: a jump, call or handler entry that the original program
-never makes produces wrong values, not an error.
+never makes produces wrong values, not an error. Large decoders, key derivations and MBA
+expressions are outlined into typed helpers, so size pressure no longer disables block keys
+or causes later arithmetic sites to be skipped.
 
 ```java
 public static int mix(int n, int n2) {
@@ -160,10 +171,11 @@ public static int $lockstitch$0(int n, int n2, int n3) {
 
 ### All passes
 
-With all four passes, `VmMath` grows from 42 decompiled lines to about 2,500, and the JAR
-grows from 1.3 KB to 39 KB. The arithmetic runs as bit loops inside the encrypted VM.
-Constant scrambling then scatters the VM's entry data, and key threading decodes those
-pieces from the live key.
+With all four passes, the arithmetic runs as bit loops inside the encrypted VM. Constant
+scrambling then scatters the VM's entry data, and key threading decodes those pieces from
+the live key. Generated computations are deliberately split across helpers and companion
+classes instead of being abandoned near a method-size limit; this can make heavily
+protected output much larger. See `examples/RESULTS.md` for current measured sizes.
 
 ## Examples
 
@@ -175,15 +187,20 @@ are in [`examples/RESULTS.md`](examples/RESULTS.md).
 
 ## Limits
 
-These are known limits, not design choices. Most come from JVM size limits, which a later
-version will remove by splitting work into helper methods and classes.
+These are known limits, not design choices.
 
-- **Size limits.** A JVM method holds at most 64 KB of bytecode. To stay under it, each
-  pass works within a per-method budget and leaves the rest plain once it runs out.
-- **Cost.** With all passes, code grows about 25x and math-heavy code runs much slower,
+- **Class-file limits.** A JVM method still holds at most 64 KiB of bytecode, a descriptor
+  at most 255 parameter slots, and a class at most 65,535 methods/constant-pool entries.
+  Generated bit loops, constant reconstruction, key decoders and MBAs are now split into
+  bounded helper methods; VM programs and their data are split into companion classes.
+  One indivisible generated computation that cannot fit is skipped or rejected with a
+  focused diagnostic rather than producing an invalid class. Arbitrary original CFGs are
+  not split.
+- **Cost.** With all passes, output grows substantially and math-heavy code runs much slower,
   up to seconds for work that took milliseconds. Use `@Exclude` or `--passes` on hot code.
-- **VM call depth.** Recursion in VM code is limited to about 1,000 frames. Deeper
-  recursion throws `ArrayIndexOutOfBoundsException` instead of `StackOverflowError`.
+- **Resources.** VM stacks grow as needed. As with ordinary JVM execution, extreme depth or
+  allocation can still end in `StackOverflowError`/`OutOfMemoryError`; there is no fixed
+  lockstitch call-depth ceiling.
 - **Coverage.**
   - The VM takes only static methods on `int`/`long` values without exceptions, objects or
     division.

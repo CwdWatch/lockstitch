@@ -166,10 +166,14 @@ class JarContractTest {
         }
         Path output = dir.resolve("collision-output.jar");
         Result result = run("--seed", "144", "--passes", "vm", collision.toString(), output.toString());
-        assertEquals(1, result.code());
-        assertTrue(result.err().contains("collides"), result.err());
-        assertTrue(result.err().contains(generated), result.err());
-        assertFalse(Files.exists(output));
+        assertEquals(0, result.code(), result.err());
+        try (var zip = new ZipFile(output.toFile())) {
+            assertArrayEquals(emptyClass(generated.substring(0, generated.length() - ".class".length())),
+                    zip.getInputStream(zip.getEntry(generated)).readAllBytes());
+            assertTrue(zip.stream().filter(e -> e.getName().endsWith(".class")
+                    && !e.getName().equals(inputName + ".class") && !e.getName().equals(generated)).count() >= 1,
+                    "the allocator must choose another generated class name");
+        }
     }
 
     @Test
