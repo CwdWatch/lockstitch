@@ -25,6 +25,11 @@ tasks.withType(JavaCompile).configureEach {
     options.release = 17
 }
 
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
 tasks.named('jar') {
     archiveClassifier = 'thin'
 }
@@ -37,14 +42,19 @@ tasks.register('fatJar', Jar) {
     }
     from sourceSets.main.output
     from({ configurations.runtimeClasspath.collect { zipTree(it) } }) {
-        exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', 'module-info.class', 'META-INF/MANIFEST.MF'
+        exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA', 'META-INF/*.EC', 'META-INF/SIG-*',
+                'module-info.class', 'META-INF/versions/**/module-info.class', 'META-INF/MANIFEST.MF'
     }
-    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    duplicatesStrategy = DuplicatesStrategy.FAIL
 }
 tasks.named('assemble') { dependsOn 'fatJar' }
 
 tasks.register('printClasspath') {
     doLast { println sourceSets.test.runtimeClasspath.asPath }
+}
+
+tasks.register('printVersion') {
+    doLast { println project.version }
 }
 
 tasks.register('passOrder', JavaExec) {

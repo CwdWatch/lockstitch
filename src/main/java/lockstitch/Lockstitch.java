@@ -15,11 +15,15 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -112,6 +116,8 @@ public final class Lockstitch {
         transform(input, output, new Options(seed, EnumSet.allOf(Pass.class), false, false), System.out);
     }
 
+    private static final LocalDateTime GENERATED_ENTRY_TIME = LocalDateTime.of(1980, 1, 1, 0, 0);
+
     static void transform(Path input, Path output, Options options, PrintStream log) throws IOException {
         if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(output.toString());
         try (var jar = new ZipFile(input.toFile())) {
@@ -122,9 +128,13 @@ public final class Lockstitch {
                 var entry = entries.nextElement();
                 String name = entry.getName();
                 if (!names.add(name)) throw new IOException("Duplicate JAR entry: " + name);
-                if (isSignature(name)) throw new IOException("Signed JAR is not supported: " + name);
+                if (name.startsWith("META-INF/versions/")) {
+                    throw new IOException("Multi-release JARs are not supported; remove entry: " + name);
+                }
+                if (isSignature(name)) {
+                    throw new IOException("Signed JARs are not supported; remove signature entry: " + name);
+                }
                 if (name.endsWith(".class")) {
-                    if (name.startsWith("META-INF/versions/")) throw new IOException("Multi-release class: " + name);
                     try (var stream = jar.getInputStream(entry)) {
                         classes.put(internalName(name), stream.readAllBytes());
                     }
@@ -133,33 +143,42 @@ public final class Lockstitch {
             var lowered = new java.util.HashSet<String>();
             var transformed = protect(classes, options.seed(), lowered,
                     Selection.of(classes, options.passes(), options.annotatedOnly()), options.verbose() ? log : null);
-            for (var name : transformed.keySet()) {
-                if (!classes.containsKey(name) && names.contains(name + ".class")) {
-                    throw new IOException("Input already contains " + name);
+            var generated = new TreeMap<String, byte[]>();
+            for (var added : transformed.entrySet()) {
+                if (classes.containsKey(added.getKey())) continue;
+                String path = added.getKey() + ".class";
+                if (names.contains(path) || generated.putIfAbsent(path, added.getValue()) != null) {
+                    throw new IOException("Generated class collides with input JAR entry: " + path);
                 }
             }
+
             Path temp = Files.createTempFile(output.toAbsolutePath().getParent(), ".lockstitch-", ".jar");
             try {
                 try (var out = new ZipOutputStream(Files.newOutputStream(temp))) {
+                    if (jar.getComment() != null) out.setComment(jar.getComment());
                     entries = jar.entries();
                     while (entries.hasMoreElements()) {
                         var entry = entries.nextElement();
                         String name = entry.getName();
-                        var copy = new ZipEntry(name);
-                        copy.setTime(entry.getTime());
-                        out.putNextEntry(copy);
+                        byte[] content;
+                        boolean changed = false;
                         if (name.endsWith(".class")) {
-                            out.write(transformed.get(internalName(name)));
+                            content = transformed.get(internalName(name));
+                            if (content == null) throw new IOException("Transformation lost input class: " + name);
+                            changed = !Arrays.equals(content, classes.get(internalName(name)));
                         } else {
                             try (var stream = jar.getInputStream(entry)) {
-                                stream.transferTo(out);
+                                content = stream.readAllBytes();
                             }
                         }
+                        out.putNextEntry(copyForOutput(entry, content, changed));
+                        out.write(content);
                         out.closeEntry();
                     }
-                    for (var added : transformed.entrySet()) {
-                        if (classes.containsKey(added.getKey())) continue;
-                        out.putNextEntry(new ZipEntry(added.getKey() + ".class"));
+                    for (var added : generated.entrySet()) {
+                        var entry = new ZipEntry(added.getKey());
+                        entry.setTimeLocal(GENERATED_ENTRY_TIME);
+                        out.putNextEntry(entry);
                         out.write(added.getValue());
                         out.closeEntry();
                     }
@@ -169,6 +188,60 @@ public final class Lockstitch {
                 Files.deleteIfExists(temp);
             }
         }
+    }
+
+    private static ZipEntry copyForOutput(ZipEntry original, byte[] content, boolean changed) {
+        var copy = new ZipEntry(original);
+        // ZipEntry's copy constructor does not copy these private FileTime fields on every JDK.
+        if (original.getLastModifiedTime() != null) copy.setLastModifiedTime(original.getLastModifiedTime());
+        if (original.getLastAccessTime() != null) copy.setLastAccessTime(original.getLastAccessTime());
+        if (original.getCreationTime() != null) copy.setCreationTime(original.getCreationTime());
+        copyExtendedTimestamps(original, copy);
+        if (copy.getMethod() == ZipEntry.DEFLATED) {
+            // ZipOutputStream recompresses data, so an input compressor's byte count is not reusable.
+            copy.setCompressedSize(-1);
+        } else if (changed && copy.getMethod() == ZipEntry.STORED) {
+            var crc = new CRC32();
+            crc.update(content);
+            copy.setSize(content.length);
+            copy.setCompressedSize(content.length);
+            copy.setCrc(crc.getValue());
+        }
+        return copy;
+    }
+
+    /** Restores access/creation times that some ZipFile implementations expose only in the raw extra field. */
+    private static void copyExtendedTimestamps(ZipEntry original, ZipEntry copy) {
+        byte[] extra = original.getExtra();
+        if (extra == null) return;
+        for (int offset = 0; offset + 4 <= extra.length; ) {
+            int tag = (extra[offset] & 0xff) | (extra[offset + 1] & 0xff) << 8;
+            int length = (extra[offset + 2] & 0xff) | (extra[offset + 3] & 0xff) << 8;
+            int data = offset + 4;
+            if (data + length > extra.length) return;
+            if (tag == 0x5455 && length >= 1) {
+                int flags = extra[data] & 0xff;
+                int cursor = data + 1;
+                if ((flags & 1) != 0 && cursor + 4 <= data + length) {
+                    copy.setLastModifiedTime(zipTime(extra, cursor));
+                    cursor += 4;
+                }
+                if ((flags & 2) != 0 && cursor + 4 <= data + length) {
+                    copy.setLastAccessTime(zipTime(extra, cursor));
+                    cursor += 4;
+                }
+                if ((flags & 4) != 0 && cursor + 4 <= data + length) {
+                    copy.setCreationTime(zipTime(extra, cursor));
+                }
+            }
+            offset = data + length;
+        }
+    }
+
+    private static java.nio.file.attribute.FileTime zipTime(byte[] extra, int offset) {
+        int seconds = (extra[offset] & 0xff) | (extra[offset + 1] & 0xff) << 8
+                | (extra[offset + 2] & 0xff) << 16 | (extra[offset + 3] & 0xff) << 24;
+        return java.nio.file.attribute.FileTime.from(java.time.Instant.ofEpochSecond(seconds));
     }
 
     /**
@@ -196,7 +269,11 @@ public final class Lockstitch {
         if (selection.enabled(Pass.SCRAMBLE)) current = ConstantScramble.transform(current, seed, selection);
         if (selection.enabled(Pass.KEYS)) current = KeyThreading.transform(current, seed, lowering.lowered(), true, selection);
         var result = new LinkedHashMap<>(current);
-        if (lowering.runtime() != null) result.put(lowering.runtime().name(), lowering.runtime().bytes());
+        if (lowering.runtime() != null
+                && result.putIfAbsent(lowering.runtime().name(), lowering.runtime().bytes()) != null) {
+            throw new IllegalStateException(
+                    "Generated VM class collides with input class: " + lowering.runtime().name() + ".class");
+        }
         if (log != null) {
             log.println("classes: " + input.size());
             for (var p : Pass.values()) {

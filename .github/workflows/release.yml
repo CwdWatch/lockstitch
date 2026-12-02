@@ -9,28 +9,34 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Read version
-        run: |
-          version=$(sed -n "s/^version = '\(.*\)'/\1/p" build.gradle)
-          if git ls-remote --exit-code --tags origin "v$version" > /dev/null; then
-            echo "::error::Tag v$version already exists. Raise the version in build.gradle."
-            exit 1
-          fi
-          echo "VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Read version
+        run: |
+          version=$(./gradlew -q printVersion)
+          if git ls-remote --exit-code --tags origin "v$version" > /dev/null; then
+            echo "::error::Tag v$version already exists. Raise the version in build.gradle."
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Test and build
         run: ./gradlew test fatJar distZip
       - name: Check examples
         run: ./examples/run.sh
+      - name: Write SHA-256 checksums
+        run: sha256sum build/libs/lockstitch.jar build/distributions/*.zip > SHA256SUMS
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -39,4 +45,5 @@ jobs:
           files: |
             build/libs/lockstitch.jar
             build/distributions/*.zip
+            SHA256SUMS
           generate_release_notes: true

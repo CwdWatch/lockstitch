@@ -64,7 +64,8 @@ class LockstitchTest {
     @Test
     void rejectsSignatureAndVersionedClassWithoutPublishing() throws Exception {
         Path output = dir.resolve("output.jar");
-        for (String unsupported : new String[]{"META-INF/test.sF", "META-INF/versions/17/X.class"}) {
+        for (String unsupported : new String[]{"META-INF/test.sF", "META-INF/versions/17/X.class",
+                "META-INF/versions/17/service.properties"}) {
             Path input = jar(Map.of(unsupported, new byte[]{1}));
             var error = assertThrows(IOException.class, () -> Lockstitch.transform(input, output, 0));
             assertTrue(error.getMessage().contains(unsupported));
@@ -161,16 +162,8 @@ class LockstitchTest {
         String seed = run.out().lines().findFirst().orElseThrow().substring("seed: ".length());
         Path second = dir.resolve("second.jar");
         assertEquals(0, run("--seed", seed, input.toString(), second.toString()).code());
-        assertEquals(read(first).keySet(), read(second).keySet());
-        read(first).forEach((name, bytes) -> assertArrayEquals(bytes, read2(second).get(name), name));
-    }
-
-    private static Map<String, byte[]> read2(Path jar) {
-        try {
-            return read(jar);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
-        }
+        assertArrayEquals(Files.readAllBytes(first), Files.readAllBytes(second),
+                "replaying the printed seed must reproduce the entire JAR");
     }
 
     @Test
