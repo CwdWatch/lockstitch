@@ -20,6 +20,7 @@ java -jar build/libs/lockstitch.jar [--seed N] [--passes bitserial,vm,scramble,k
 ```
 
 - `--seed` makes the output reproducible. Without it, a random seed is used and printed.
+  Reusing that seed with the same input bytes and options produces a byte-identical JAR.
 - `--passes` picks passes. They always run in the order below.
 - `--annotated-only` transforms only methods marked `@lockstitch.Obfuscate`.
 
@@ -187,7 +188,11 @@ version will remove by splitting work into helper methods and classes.
   - The VM takes only static methods on `int`/`long` values without exceptions, objects or
     division.
   - Bit loops skip division, remainder and conversions.
-  - Signed and multi-release JARs are rejected.
+  - Signed and multi-release JARs are rejected with the unsupported entry named in the error.
+- **ZIP metadata.** Entry methods, comments, extra fields and timestamps, plus the archive
+  comment, are preserved. Resource and service-file bytes are unchanged. Generated entries
+  use the ZIP epoch and sorted order. Java's ZIP API does not expose Unix external attributes,
+  so those attributes are the one archive-metadata field lockstitch cannot preserve.
 
 ## Build
 
@@ -198,7 +203,9 @@ version will remove by splitting work into helper methods and classes.
 ```
 
 To release, raise `version` in `build.gradle`, push, and run **Actions → release → Run
-workflow**. It tests, checks the examples, tags `v<version>` and publishes the JAR.
+workflow**. It tests, checks the examples, tags `v<version>`, and publishes the reproducible
+JAR and distribution ZIP with a `SHA256SUMS` file. `./gradlew -q printVersion` prints the
+version used by the workflow.
 
 ## License
 
